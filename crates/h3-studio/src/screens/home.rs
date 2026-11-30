@@ -256,6 +256,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                             })
                             .collect(),
                     }],
+                    characters: vec![],
                 };
                 if !app.local.projects.iter().any(|p| p.id == id) {
                     app.local.projects.push(proj);

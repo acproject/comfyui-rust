@@ -209,8 +209,7 @@ fn gen_context(app: &mut H3App, ui: &mut egui::Ui, shot: &crate::state::Shot, re
     );
     let (cname, crole) = app
         .local
-        .characters
-        .first()
+        .selected_character()
         .map(|c| (c.name.clone(), c.role.clone()))
         .unwrap_or_else(|| {
             (

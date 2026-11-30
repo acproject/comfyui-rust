@@ -154,9 +154,9 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     ui.painter().rect_filled(strip, 12.0f32, color::panel());
     ui.painter().rect_stroke(strip, 12.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
     ui.painter().text(egui::pos2(strip.left() + 20.0, strip.top() + 22.0), Align2::LEFT_CENTER, tr(lang, "Character Library"), FontId::new(13.0, FontFamily::Proportional), color::text());
-    ui.painter().text(egui::pos2(strip.right() - 20.0, strip.top() + 22.0), Align2::RIGHT_CENTER, &tf(lang, "Reusable across projects · {} characters linked", &[&app.local.characters.len()]), FontId::new(10.0, FontFamily::Proportional), color::text3());
-    let mut open_char = None;
-    for (i, c) in app.local.characters.iter().enumerate() {
+    ui.painter().text(egui::pos2(strip.right() - 20.0, strip.top() + 22.0), Align2::RIGHT_CENTER, &tf(lang, "Reusable across projects · {} characters linked", &[&app.local.characters().len()]), FontId::new(10.0, FontFamily::Proportional), color::text3());
+    let mut open_char: Option<String> = None;
+    for (i, c) in app.local.characters().iter().enumerate() {
         let card_x = strip.left() + 20.0 + i as f32 * 248.0;
         let card_rect = Rect::from_min_size(egui::pos2(card_x, strip.top() + 36.0), egui::vec2(236.0, 98.0));
         let card_resp = ui.interact(card_rect, ui.id().with(("proj-char-card", i)), Sense::click());
@@ -167,14 +167,16 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
         ui.painter().circle_filled(egui::pos2(card_rect.left() + 34.0, card_rect.top() + 32.0), 15.0, color::thumb());
         ui.painter().circle_stroke(egui::pos2(card_rect.left() + 34.0, card_rect.top() + 32.0), 15.0, Stroke::new(1.6, accent));
         ui.painter().text(egui::pos2(card_rect.left() + 58.0, card_rect.top() + 26.0), Align2::LEFT_CENTER, &c.name, FontId::new(12.5, FontFamily::Proportional), color::text());
-        ui.painter().text(egui::pos2(card_rect.left() + 58.0, card_rect.top() + 46.0), Align2::LEFT_CENTER, &tf(lang, "{} · {} refs", &[&c.role, &c.refs]), FontId::new(10.0, FontFamily::Proportional), color::text2());
+        ui.painter().text(egui::pos2(card_rect.left() + 58.0, card_rect.top() + 46.0), Align2::LEFT_CENTER, &tf(lang, "{} · {} assets", &[&c.role, &c.assets.len()]), FontId::new(10.0, FontFamily::Proportional), color::text2());
         ui.painter().text(egui::pos2(card_rect.left() + 58.0, card_rect.top() + 66.0), Align2::LEFT_CENTER, &tf(lang, "consistency {} · {}", &[&format!("{:.0}%", c.consistency), &c.updated_at]), FontId::new(9.5, FontFamily::Proportional), color::text3());
-        if card_resp.clicked() { open_char = Some(i); }
+        if card_resp.clicked() { open_char = Some(c.id.clone()); }
     }
-    if let Some(i) = open_char {
-        let name = app.local.characters.get(i).map(|c| c.name.clone()).unwrap_or_default();
+    if let Some(id) = open_char {
+        let name = app.local.character(&id).map(|c| c.name.clone()).unwrap_or_default();
+        app.local.selected_character_id = Some(id);
+        app.local.save();
         app.set_toast(tf(lang, "Open reference assets for {}", &[&name]));
-        app.nav_to(Screen::Assets);
+        app.nav_to(Screen::Characters);
     }
 }
 

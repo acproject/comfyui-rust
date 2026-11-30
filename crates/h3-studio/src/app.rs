@@ -340,6 +340,8 @@ pub struct H3App {
     pub run_pending_shot_id: Option<String>,
     /// Screen to return to when the run screen's Back button is pressed.
     pub run_return_screen: Screen,
+    /// Screen to return to when an image workflow screen's Back chip is pressed.
+    pub workflow_return: Screen,
 
     /// Transient, in-memory UI selections/toggles (not persisted).
     pub ui: crate::ui_state::UiState,
@@ -440,6 +442,7 @@ impl H3App {
             cine_prompt: String::new(),
             run_pending_shot_id: None,
             run_return_screen: Screen::Storyboard,
+            workflow_return: Screen::Characters,
             ui: crate::ui_state::UiState {
                 new_project_aspect: "16:9".into(),
                 new_project_style: "Cinematic Wuxia".into(),

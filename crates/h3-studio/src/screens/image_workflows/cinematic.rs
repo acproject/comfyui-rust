@@ -4,17 +4,17 @@ use egui::{Align2, Color32, FontId, FontFamily, Rect, Stroke, StrokeKind};
 use crate::app::H3App;
 use crate::theme::{color, typography};
 use crate::widgets;
-use super::{field_label, spec_table, node_row, input_panel, output_preview, bottom_action, kv_row, panel_frame, input_picker};
+use super::{field_label, spec_table, node_row, input_panel, output_preview, bottom_action, kv_row, panel_frame, input_picker, back_chip, character_defaults, save_output_to_character};
 
 pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     use crate::i18n::{tr, tf};
     let lang = app.lang();
     ui.colored_label(color::text3(), egui::RichText::new(tr(lang, "Pipeline · image workflow — runs in parallel with the combined flow")).size(11.0));
     ui.add_space(8.0);
+    back_chip(ui, app);
+    ui.add_space(6.0);
 
-    let image = app.selected_input_image.clone()
-        .or_else(|| app.input_images.first().cloned())
-        .unwrap_or_else(|| "front.png".to_string());
+    let (image, char_name, char_id) = character_defaults(app, false, "front.png");
 
     let total_w = ui.available_width();
     let w_in = total_w * 0.27;
@@ -25,7 +25,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.set_width(w_in);
             panel_frame().show(ui, |ui| {
-                input_panel(ui, app, "input-front-c", Some(&image), tr(lang, "Xiao Mei — Swordswoman"), "char_001 · v3", tr(lang, "Reference card · clothing & styling locked"), tr(lang, "INPUT"), color::indigo(), false);
+                input_panel(ui, app, "input-front-c", Some(&image), &char_name, &char_id, tr(lang, "Reference card · clothing & styling locked"), tr(lang, "INPUT"), color::indigo(), false);
             });
         });
 
@@ -123,7 +123,12 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
                 ui.add_space(12.0);
                 if bottom_action(ui, tr(lang, "↓  Save to project assets"), color::indigo()) {
-                    app.toast_success(tr(lang, "cinematic saved to project assets (demo)").to_string());
+                    let cine_file = app.last_cinematic.clone().unwrap_or_else(|| "cinematic_bamboo.png".to_string());
+                    if save_output_to_character(app, &cine_file, "cinematic", "cinematic") {
+                        app.toast_success(tf(lang, "Saved {} → {}", &[&cine_file, &char_name]).to_string());
+                    } else {
+                        app.toast_warning(tr(lang, "Select a character first").to_string());
+                    }
                 }
             });
         });

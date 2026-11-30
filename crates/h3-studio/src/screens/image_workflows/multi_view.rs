@@ -4,17 +4,17 @@ use egui::{Align2, Color32, FontId, FontFamily, Rect, Stroke, StrokeKind};
 use crate::app::H3App;
 use crate::theme::{color, typography};
 use crate::widgets;
-use super::{field_label, spec_table, node_row, input_panel, bottom_action, kv_row, panel_frame, input_picker};
+use super::{field_label, spec_table, node_row, input_panel, bottom_action, kv_row, panel_frame, input_picker, back_chip, character_defaults, save_output_to_character};
 
 pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     use crate::i18n::{tr, tf};
     let lang = app.lang();
     ui.colored_label(color::text3(), egui::RichText::new(tr(lang, "Pipeline · image workflow — step 2 of the combined flow (consumes transparent PNG)")).size(11.0));
     ui.add_space(8.0);
+    back_chip(ui, app);
+    ui.add_space(6.0);
 
-    let image = app.selected_input_image.clone()
-        .or_else(|| app.input_images.first().cloned())
-        .unwrap_or_else(|| "front_cutout.png".to_string());
+    let (image, char_name, char_id) = character_defaults(app, true, "front_cutout.png");
 
     let total_w = ui.available_width();
     let w_in = total_w * 0.27;
@@ -25,7 +25,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             ui.set_width(w_in);
             panel_frame().show(ui, |ui| {
-                input_panel(ui, app, "input-front-m", Some(&image), tr(lang, "Xiao Mei — Swordswoman"), "char_001 · v3", tr(lang, "From Remove BG · transparent source (best result)"), tr(lang, "INPUT"), color::amber(), true);
+                input_panel(ui, app, "input-front-m", Some(&image), &char_name, &char_id, tr(lang, "From Remove BG · transparent source (best result)"), tr(lang, "INPUT"), color::amber(), true);
             });
         });
 
@@ -200,7 +200,25 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
                 ui.add_space(12.0);
                 if bottom_action(ui, tr(lang, "↓  Save merged + per-view"), color::amber()) {
-                    app.toast_success(tr(lang, "4-view saved to project assets (demo)").to_string());
+                    let merged = app.last_multiview.clone().unwrap_or_else(|| "4view_grid.png".to_string());
+                    let merged_role = match app.multiview_save_as {
+                        crate::workflows::SaveAs::Merged => "4view",
+                        _ => "merged",
+                    };
+                    let mut ok = save_output_to_character(app, &merged, merged_role, "multi_view");
+                    for (vf, vr) in [
+                        ("v_front.png", "front-view"),
+                        ("v_side.png", "side-view"),
+                        ("v_back.png", "back-view"),
+                        ("v_top.png", "top-view"),
+                    ] {
+                        ok = save_output_to_character(app, vf, vr, "multi_view") || ok;
+                    }
+                    if ok {
+                        app.toast_success(tf(lang, "Saved 4-view → {}", &[&char_name]).to_string());
+                    } else {
+                        app.toast_warning(tr(lang, "Select a character first").to_string());
+                    }
                 }
             });
         });

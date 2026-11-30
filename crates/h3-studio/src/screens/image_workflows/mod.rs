@@ -201,3 +201,97 @@ pub fn input_picker(ui: &mut egui::Ui, app: &mut H3App, current: &str, label: &s
         ui.colored_label(color::text3(), egui::RichText::new(current).monospace().size(9.5));
     });
 }
+
+/// Back chip shown at the top-right of a workflow screen; navigates to
+/// `app.workflow_return` (e.g. Characters). The arrow is drawn with painter
+/// primitives because the font lacks glyphs like ←.
+pub fn back_chip(ui: &mut egui::Ui, app: &mut H3App) {
+    use crate::i18n::tr;
+    let lang = app.lang();
+    let target = app.workflow_return;
+    let label = match target {
+        crate::app::Screen::Characters => tr(lang, "Characters"),
+        crate::app::Screen::Assets => tr(lang, "Reference Assets"),
+        _ => tr(lang, "Back"),
+    }
+    .to_string();
+
+    let chip_w = 104.0_f32;
+    let chip_h = 28.0_f32;
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), chip_h + 6.0), egui::Sense::hover());
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(row.right() - chip_w, row.top() + 3.0),
+        egui::vec2(chip_w, chip_h),
+    );
+    let resp = ui.interact(rect, ui.id().with("workflow_back"), egui::Sense::click());
+    let hov = resp.hovered();
+    ui.painter().rect_filled(rect, 14.0, if hov { color::card() } else { color::panel() });
+    ui.painter().rect_stroke(rect, 14.0, Stroke::new(1.0, color::border()), StrokeKind::Middle);
+    let ax = rect.left() + 16.0;
+    let ay = rect.center().y;
+    ui.painter()
+        .line_segment([egui::pos2(ax, ay - 5.0), egui::pos2(ax - 5.0, ay)], Stroke::new(1.6, color::text2()));
+    ui.painter()
+        .line_segment([egui::pos2(ax - 5.0, ay), egui::pos2(ax, ay + 5.0)], Stroke::new(1.6, color::text2()));
+    ui.painter().text(
+        egui::pos2(ax + 8.0, ay),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(10.5, FontFamily::Proportional),
+        color::text2(),
+    );
+    if resp.clicked() {
+        app.nav_to(target);
+    }
+}
+
+/// Derive the workflow's input image + character display name/id line from the
+/// currently selected character's assets. `want_output` picks an output-origin
+/// asset (e.g. a cutout for Multi-View); otherwise an input-origin asset (a
+/// front reference). Falls back to app inputs / `fallback` when absent.
+pub fn character_defaults(app: &H3App, want_output: bool, fallback: &str) -> (String, String, String) {
+    let ch = app.local.selected_character();
+    let name = ch.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "Xiao Mei".to_string());
+    let role = ch.as_ref().map(|c| c.role.clone()).unwrap_or_else(|| "Swordswoman".to_string());
+    let id_line = ch
+        .as_ref()
+        .map(|c| format!("{} · v3", c.id))
+        .unwrap_or_else(|| "char_001 · v3".to_string());
+    let image = ch
+        .as_ref()
+        .and_then(|c| {
+            c.assets
+                .iter()
+                .find(|a| if want_output { a.origin == "output" } else { a.origin == "input" })
+                .map(|a| a.filename.clone())
+        })
+        .or_else(|| app.selected_input_image.clone())
+        .or_else(|| app.input_images.first().cloned())
+        .unwrap_or_else(|| fallback.to_string());
+    (image, format!("{} — {}", name, role), id_line)
+}
+
+/// Append a generated output file as an asset of the selected character and
+/// persist. Returns false when no character is selected (caller should warn).
+pub fn save_output_to_character(app: &mut H3App, filename: &str, role: &str, source: &str) -> bool {
+    let Some(id) = app.local.selected_character_id.clone() else {
+        return false;
+    };
+    let Some(ch) = app.local.character_mut(&id) else {
+        return false;
+    };
+    if !ch.assets.iter().any(|a| a.filename == filename) {
+        ch.assets.push(crate::state::CharacterAsset {
+            id: format!("{}-{}", source, filename),
+            filename: filename.to_string(),
+            name: filename.to_string(),
+            role: role.to_string(),
+            origin: "output".into(),
+            source: source.into(),
+            created_at: "now".into(),
+        });
+    }
+    app.local.save();
+    true
+}
+
