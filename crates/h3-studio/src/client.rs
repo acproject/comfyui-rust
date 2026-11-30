@@ -73,6 +73,31 @@ impl ComfyClient {
         self.get_json("/history")
     }
 
+    /// Interrupt the prompt currently executing on the server — stops the
+    /// running job (the server records it as interrupted / failed).
+    pub fn interrupt(&self) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(self.url("/interrupt"))
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("interrupt → HTTP {}", status));
+        }
+        Ok(())
+    }
+
+    /// Remove one or more prompt_ids from the pending queue — jobs that have
+    /// been queued but have not started executing yet.
+    pub fn delete_queue(&self, prompt_ids: &[String]) -> Result<(), String> {
+        if prompt_ids.is_empty() {
+            return Ok(());
+        }
+        self.post_json("/queue", serde_json::json!({ "delete": prompt_ids }))?;
+        Ok(())
+    }
+
     pub fn system_stats(&self) -> Result<serde_json::Value, String> {
         self.get_json("/system_stats")
     }

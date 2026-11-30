@@ -15,12 +15,17 @@ use crate::workflows::{fl2va_workflow, ref2va_workflow, Fl2VaParams, Ref2VaParam
 const VAE_DIR: &str = "/home/acproject/usb/comfyui/models/MiniMax-H3/Ref2VA/video_vae";
 
 /// Build the video workflow graph for a shot from its editable prompt + ref image.
-fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_json::Value {
-    let input_image = shot
+pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_json::Value {
+    let first_frame = shot
         .reference_image
         .clone()
         .or_else(|| app.input_images.first().cloned())
         .unwrap_or_else(|| "OK_033_00000.png".to_string());
+    let last_frame = shot
+        .last_frame
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| first_frame.clone());
     let prompt = if shot.prompt.trim().is_empty() {
         default_prompt(&shot.mode)
     } else {
@@ -31,7 +36,7 @@ fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_json::Value
     let prefix = format!("h3_{}_{:02}", shot.mode.to_lowercase(), shot.number);
     match shot.mode.as_str() {
         "Ref2VA" => ref2va_workflow(&Ref2VaParams {
-            image: input_image,
+            image: first_frame.clone(),
             view_descriptions: ["Front".into(), "Back".into(), "Left".into(), "Right".into()],
             vae_dir: VAE_DIR.into(),
             prompt,
@@ -47,8 +52,8 @@ fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_json::Value
             prefix,
         }),
         _ => fl2va_workflow(&Fl2VaParams {
-            first_frame: input_image.clone(),
-            last_frame: input_image,
+            first_frame: first_frame.clone(),
+            last_frame,
             prompt,
             fps,
             height: 480,
@@ -85,283 +90,748 @@ fn shot_progress(app: &H3App, ui: &egui::Ui, shot: &crate::state::Shot) -> f32 {
     0.0
 }
 
-/// Draw one shot card into the current cell. Returns (clicked, generate_clicked).
-fn draw_shot_card(
-    app: &mut H3App,
-    ui: &mut egui::Ui,
-    shot: Option<&crate::state::Shot>,
-    seed: u32,
-    card_w: f32,
-) -> (bool, bool) {
-    let (rect, outer) = ui.allocate_exact_size(egui::vec2(card_w, 160.0), egui::Sense::click());
-
-    let selected = shot
-        .map(|s| app.local.selected_shot_id.as_deref() == Some(s.id.as_str()))
-        .unwrap_or(false);
-
-    ui.painter().rect_filled(rect, 12.0f32, color::panel());
-    ui.painter().rect_stroke(
-        rect,
-        12.0f32,
-        Stroke::new(
-            if selected { 1.6 } else { 1.0 },
-            if selected { color::indigo() } else { color::border() },
-        ),
-        StrokeKind::Middle,
-    );
-    if selected {
-        ui.painter().rect_filled(
-            Rect::from_min_size(rect.min, egui::vec2(rect.width(), 3.5)),
-            3.0f32,
-            color::indigo(),
-        );
-    }
-
-    let mut clicked = false;
-    let mut generate = false;
-    let lang = app.lang();
-
-    if let Some(shot) = shot {
-        let tone = status_tone(shot.status);
-        let well = Rect::from_min_size(
-            egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-            egui::vec2(rect.width() - 24.0, 56.0),
-        );
-        // Show the real reference image when available; otherwise the placeholder.
-        if let Some(img) = shot.reference_image.as_deref() {
-            let key = format!("story-ref-{}", img);
-            app.request_image_bytes(&key, img);
-            if let Some(tex) = app.textures.peek(&key) {
-                ui.painter().image(
-                    tex.id(),
-                    well,
-                    Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                crate::placeholder::bamboo_scene(ui, well, 3 + seed);
-            }
-        } else {
-            crate::placeholder::bamboo_scene(ui, well, 3 + seed);
-        }
-        ui.painter()
-            .rect_stroke(well, 8.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
-
-        ui.painter().text(
-            egui::pos2(well.left() + 12.0, well.top() + 15.0),
-            Align2::LEFT_CENTER,
-            &crate::i18n::tf(lang, "SHOT {}", &[&format!("{:02}", shot.number)]),
-            FontId::new(9.5, FontFamily::Proportional),
-            color::text(),
-        );
-        let chip_rect =
-            Rect::from_min_size(egui::pos2(well.right() - 62.0, well.top() + 10.0), egui::vec2(52.0, 20.0));
-        ui.painter().rect_filled(chip_rect, 10.0f32, tone.dim());
-        ui.painter().text(
-            chip_rect.center(),
-            Align2::CENTER_CENTER,
-            status_label(lang, shot.status),
-            FontId::new(9.5, FontFamily::Proportional),
-            tone.accent(),
-        );
-
-        ui.painter().text(
-            egui::pos2(rect.left() + 16.0, rect.top() + 78.0),
-            Align2::LEFT_CENTER,
-            &shot.title,
-            FontId::new(12.5, FontFamily::Proportional),
-            color::text(),
-        );
-        ui.painter().text(
-            egui::pos2(rect.left() + 16.0, rect.top() + 97.0),
-            Align2::LEFT_CENTER,
-            &crate::i18n::tf(lang, "{} · {}s", &[&shot.mode, &shot.duration]),
-            FontId::new(10.5, FontFamily::Proportional),
-            color::text2(),
-        );
-
-        // Live progress bar (real value/max from WebSocket, or pulse while Running).
-        if shot.status == crate::state::ShotStatus::Running
-            || shot.status == crate::state::ShotStatus::Queued
-        {
-            let prog_rect = Rect::from_min_size(
-                egui::pos2(rect.left() + 16.0, rect.top() + 114.0),
-                egui::vec2(rect.width() - 108.0, 4.0),
-            );
-            let ratio = shot_progress(app, ui, shot);
-            widgets::progress_bar(ui, prog_rect, ratio, tone.accent(), 2.0);
-        }
-
-        // Output filename once generated.
-        if let Some(out) = shot.output.as_deref() {
-            let short: String = out.chars().rev().take(26).collect::<String>().chars().rev().collect();
-            ui.painter().text(
-                egui::pos2(rect.left() + 16.0, rect.top() + 126.0),
-                Align2::LEFT_CENTER,
-                &format!("↳ {}", short),
-                FontId::new(9.0, FontFamily::Monospace),
-                color::text3(),
-            );
-        }
-
-        let btn_rect =
-            Rect::from_min_size(egui::pos2(rect.right() - 86.0, rect.bottom() - 28.0), egui::vec2(70.0, 22.0));
-        let btn_resp = ui.interact(
-            btn_rect,
-            ui.id().with(("shot-gen", shot.id.clone())),
-            egui::Sense::click(),
-        );
-        ui.painter().rect_filled(btn_rect, 6.0f32, color::card());
-        ui.painter()
-            .rect_stroke(btn_rect, 6.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
-        ui.painter().text(
-            btn_rect.center(),
-            Align2::CENTER_CENTER,
-            crate::i18n::tr(lang, "Generate"),
-            FontId::new(9.5, FontFamily::Proportional),
-            color::text(),
-        );
-        generate = btn_resp.clicked();
-
-        clicked = outer.clicked() && !generate;
-    }
-
-    let _ = outer;
-    (clicked, generate)
-}
-
-/// Inspector panel for the selected shot: editable prompt + reference image.
-fn draw_shot_inspector(app: &mut H3App, ui: &mut egui::Ui, shot_id: &str) {
-    let lang = app.lang();
+/// Three-column generation studio for the selected shot, mirroring
+/// H3_Studio_Design/06-generation-fl2va.svg: left SHOT CONTEXT, center VIDEO
+/// PREVIEW, right PROMPT. Column widths are all derived from the available
+/// width so the panel never forces a horizontal scrollbar.
+fn draw_generation_panel(app: &mut H3App, ui: &mut egui::Ui, shot_id: &str) {
     let shot = match app.local.shot(shot_id) {
         Some((_, _, s)) => s.clone(),
         None => return,
     };
+    let is_fl2va = shot.mode != "Ref2VA";
 
-    let panel_h = 168.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), panel_h), Sense::hover());
-    ui.painter().rect_filled(rect, 12.0, color::panel());
-    ui.painter()
-        .rect_stroke(rect, 12.0, Stroke::new(1.0, color::border()), StrokeKind::Middle);
+    // Fill the remaining viewport height: the shot-card grid was removed (shots
+    // are switched via the timeline above), so this panel inherits that space.
+    // A floor keeps it usable on short windows.
+    let panel_h = (ui.available_height() - 12.0).max(480.0);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), panel_h), Sense::hover());
+    let g = 16.0;
+    let w = row.width();
+    let left_w = (w * 0.21).clamp(260.0, 360.0);
+    let right_w = (w * 0.22).clamp(280.0, 380.0);
+    let center_w = (w - left_w - right_w - 2.0 * g).max(300.0);
 
-    let label = format!("S01 · Shot {:02} · {} · {} ({}s)", shot.number, shot.title, shot.mode, shot.duration);
-    ui.painter().text(
-        egui::pos2(rect.left() + 16.0, rect.top() + 16.0),
-        Align2::LEFT_CENTER,
-        &label,
-        FontId::new(13.0, FontFamily::Proportional),
-        color::text(),
+    let left = Rect::from_min_size(row.min, egui::vec2(left_w, panel_h));
+    let center = Rect::from_min_size(
+        egui::pos2(row.left() + left_w + g, row.top()),
+        egui::vec2(center_w, panel_h),
     );
-    let tone = status_tone(shot.status);
-    let chip = Rect::from_min_size(egui::pos2(rect.right() - 72.0, rect.top() + 10.0), egui::vec2(56.0, 22.0));
-    ui.painter().rect_filled(chip, 11.0, tone.dim());
-    ui.painter().text(
-        chip.center(),
-        Align2::CENTER_CENTER,
-        status_label(lang, shot.status),
-        FontId::new(9.5, FontFamily::Proportional),
-        tone.accent(),
+    let right = Rect::from_min_size(
+        egui::pos2(center.right() + g, row.top()),
+        egui::vec2(right_w, panel_h),
     );
 
-    ui.painter().text(
-        egui::pos2(rect.left() + 16.0, rect.top() + 42.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr(lang, "Prompt"),
-        FontId::new(10.0, FontFamily::Proportional),
-        color::text2(),
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 16.0, rect.top() + 104.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr(lang, "Reference image (first frame)"),
-        FontId::new(10.0, FontFamily::Proportional),
-        color::text2(),
-    );
-    if let Some(out) = shot.output.as_deref() {
-        ui.painter().text(
-            egui::pos2(rect.left() + 16.0, rect.top() + 148.0),
-            Align2::LEFT_CENTER,
-            &format!("Output · {}", out),
-            FontId::new(9.5, FontFamily::Monospace),
-            color::text3(),
-        );
+    for r in [left, center, right] {
+        ui.painter().rect_filled(r, 12.0, color::panel());
+        ui.painter().rect_stroke(r, 12.0, Stroke::new(1.0, color::border()), StrokeKind::Middle);
     }
 
-    // Snapshot inputs before the mutable borrow of app.local.
+    gen_context(app, ui, &shot, left);
+    gen_preview(app, ui, &shot, center, is_fl2va);
+    gen_prompt(app, ui, shot_id, &shot, right, is_fl2va);
+
+    if shot.status == crate::state::ShotStatus::Running
+        || shot.status == crate::state::ShotStatus::Queued
+    {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Left column: shot metadata, character reference, reference assets list and
+/// capability status (pure display from existing state — no new fields).
+fn gen_context(app: &mut H3App, ui: &mut egui::Ui, shot: &crate::state::Shot, rect: Rect) {
+    let lang = app.lang();
+    let pad = 16.0;
+    let x = rect.left() + pad;
+    let mut y = rect.top() + pad + 4.0;
+
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "SHOT CONTEXT"),
+        FontId::new(10.0, FontFamily::Proportional),
+        color::text2(),
+    );
+    y += 26.0;
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        &format!("S01 · Shot {:02}", shot.number),
+        FontId::new(15.0, FontFamily::Proportional),
+        color::text(),
+    );
+    y += 22.0;
+    let title = if shot.title.trim().is_empty() {
+        crate::i18n::tr(lang, "(untitled)")
+    } else {
+        shot.title.as_str()
+    };
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text2(),
+    );
+    y += 18.0;
+    let fps = app.local.project().map(|p| p.fps).unwrap_or(24);
+    let res = app
+        .local
+        .project()
+        .map(|p| p.resolution.clone())
+        .unwrap_or_else(|| "1920×1080".to_string());
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        &format!("{}s · {}fps · {}", shot.duration, fps, res),
+        FontId::new(10.0, FontFamily::Monospace),
+        color::text3(),
+    );
+    y += 28.0;
+
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "Character reference"),
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text2(),
+    );
+    y += 22.0;
+    let cx = x + 16.0;
+    let cy = y + 12.0;
+    ui.painter()
+        .circle_filled(egui::pos2(cx, cy), 16.0, color::card());
+    ui.painter().circle_stroke(
+        egui::pos2(cx, cy),
+        16.0,
+        Stroke::new(1.0, color::indigo()),
+    );
+    let (cname, crole) = app
+        .local
+        .characters
+        .first()
+        .map(|c| (c.name.clone(), c.role.clone()))
+        .unwrap_or_else(|| {
+            (
+                crate::i18n::tr(lang, "No character attached").to_string(),
+                "—".to_string(),
+            )
+        });
+    ui.painter().text(
+        egui::pos2(cx + 26.0, y + 8.0),
+        Align2::LEFT_CENTER,
+        &cname,
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text(),
+    );
+    ui.painter().text(
+        egui::pos2(cx + 26.0, y + 24.0),
+        Align2::LEFT_CENTER,
+        &crole,
+        FontId::new(10.0, FontFamily::Proportional),
+        color::text3(),
+    );
+    y += 52.0;
+
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "REFERENCE ASSETS"),
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text2(),
+    );
+    y += 20.0;
+    let mut assets: Vec<(String, &'static str)> = Vec::new();
+    if let Some(r) = shot.reference_image.as_deref() {
+        if !r.trim().is_empty() {
+            assets.push((r.to_string(), "Image"));
+        }
+    }
+    if let Some(l) = shot.last_frame.as_deref() {
+        if !l.trim().is_empty() {
+            assets.push((l.to_string(), "Image"));
+        }
+    }
+    if let Some(o) = shot.output.as_deref() {
+        assets.push((o.to_string(), "Video"));
+    }
+    for (name, tag) in &assets {
+        let h = 36.0;
+        let item = Rect::from_min_size(egui::pos2(x, y), egui::vec2(rect.width() - 2.0 * pad, h));
+        ui.painter().rect_filled(item, 8.0, color::card());
+        ui.painter()
+            .rect_stroke(item, 8.0, Stroke::new(1.0, color::border()), StrokeKind::Middle);
+        let accent = if *tag == "Video" {
+            Color32::from_rgb(0xE5, 0xAD, 0x59)
+        } else {
+            color::teal()
+        };
+        ui.painter().rect_filled(
+            Rect::from_min_size(egui::pos2(item.left(), item.top()), egui::vec2(3.0, h)),
+            1.5,
+            accent,
+        );
+        ui.painter().text(
+            egui::pos2(item.left() + 12.0, item.top() + 13.0),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(11.0, FontFamily::Proportional),
+            color::text(),
+        );
+        ui.painter().text(
+            egui::pos2(item.left() + 12.0, item.top() + 26.0),
+            Align2::LEFT_CENTER,
+            tag,
+            FontId::new(10.0, FontFamily::Proportional),
+            color::text3(),
+        );
+        y += h + 8.0;
+    }
+    if assets.is_empty() {
+        ui.painter().text(
+            egui::pos2(x, y),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr(lang, "No references attached"),
+            FontId::new(10.0, FontFamily::Proportional),
+            color::text3(),
+        );
+        y += 20.0;
+    }
+    y += 10.0;
+
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "CAPABILITY STATUS"),
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text2(),
+    );
+    y += 20.0;
+    let caps: [(&str, bool); 2] = [
+        ("FL2VA · first/last frame + prompt", true),
+        ("Ref2VA · multimodal references", true),
+    ];
+    for (label, ok) in caps {
+        let dot = egui::pos2(x + 4.0, y);
+        let dc = if ok {
+            color::teal()
+        } else {
+            Color32::from_rgb(0xE3, 0x6D, 0x6D)
+        };
+        ui.painter().circle_filled(dot, 4.0, dc);
+        ui.painter().text(
+            egui::pos2(x + 14.0, y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(10.0, FontFamily::Proportional),
+            color::text(),
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - pad, y),
+            Align2::RIGHT_CENTER,
+            if ok { "SUPPORTED" } else { "UNSUPPORTED" },
+            FontId::new(9.0, FontFamily::Proportional),
+            dc,
+        );
+        y += 22.0;
+    }
+}
+
+/// Center column: large 16:9 preview with a play-button overlay and a small
+/// last-frame thumbnail pinned to the corner (FL2VA). Clicks open the viewer.
+fn gen_preview(
+    app: &mut H3App,
+    ui: &mut egui::Ui,
+    shot: &crate::state::Shot,
+    rect: Rect,
+    is_fl2va: bool,
+) {
+    let lang = app.lang();
+    let pad = 16.0;
+    let x = rect.left() + pad;
+    let y0 = rect.top() + pad + 4.0;
+    ui.painter().text(
+        egui::pos2(x, y0),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "VIDEO PREVIEW · first frame + last frame"),
+        FontId::new(11.0, FontFamily::Proportional),
+        color::text2(),
+    );
+
+    let well_x = x;
+    let well_y = y0 + 16.0;
+    let well_w = rect.width() - 2.0 * pad;
+    let cap_top = well_y - rect.top();
+    let well_h = (well_w * 9.0 / 16.0).min(rect.height() - cap_top - pad - 22.0);
+    let well = Rect::from_min_size(egui::pos2(well_x, well_y), egui::vec2(well_w, well_h.max(160.0)));
+
+    let first = shot
+        .reference_image
+        .clone()
+        .or_else(|| app.input_images.first().cloned())
+        .unwrap_or_else(|| "OK_033_00000.png".to_string());
+    let show_output = shot.output.is_some();
+    let (src, key): (String, String) = if let Some(o) = shot.output.as_deref() {
+        (o.to_string(), format!("gen-out-{}", o))
+    } else {
+        (
+            first.clone(),
+            format!("gen-first-{}|{}", shot.id, first),
+        )
+    };
+    app.request_image_bytes(&key, &src);
+    ui.painter()
+        .rect_filled(well, 10.0, Color32::from_rgb(0x15, 0x19, 0x1E));
+    if let Some(tex) = app.textures.peek(&key) {
+        ui.painter().image(
+            tex.id(),
+            well,
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        crate::placeholder::bamboo_scene(ui, well, 21);
+    }
+    let resp = ui.interact(
+        well,
+        ui.id().with(("gen-preview", shot.id.clone())),
+        Sense::click(),
+    );
+    let stroke = if resp.hovered() {
+        Stroke::new(1.6, color::indigo())
+    } else {
+        Stroke::new(1.0, color::border())
+    };
+    ui.painter()
+        .rect_stroke(well, 10.0, stroke, StrokeKind::Middle);
+
+    let c = well.center();
+    let r = 34.0;
+    ui.painter().circle_filled(
+        c,
+        r,
+        Color32::from_rgba_premultiplied(11, 18, 25, 217),
+    );
+    ui.painter()
+        .circle_stroke(c, r, Stroke::new(2.0, color::indigo()));
+    let tri = vec![
+        egui::pos2(c.x - 8.0, c.y - 11.0),
+        egui::pos2(c.x - 8.0, c.y + 11.0),
+        egui::pos2(c.x + 12.0, c.y),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(tri, color::indigo(), Stroke::NONE));
+
+    if resp.clicked() {
+        let kind = if show_output {
+            crate::media::kind_from_name(&src)
+        } else {
+            crate::media::MediaKind::Image
+        };
+        let source = if show_output {
+            crate::media::ViewerSource::Output(src.clone())
+        } else {
+            crate::media::ViewerSource::Input(src.clone())
+        };
+        app.open_viewer(source, src, kind);
+    }
+
+    let fps = app.local.project().map(|p| p.fps).unwrap_or(24);
+    let cap = format!("1920×1080 · {}fps · {}s", fps, shot.duration);
+    ui.painter().text(
+        egui::pos2(well.center().x, well.bottom() + 14.0),
+        Align2::CENTER_CENTER,
+        &cap,
+        FontId::new(10.0, FontFamily::Proportional),
+        color::text3(),
+    );
+
+    if is_fl2va && well.width() > 220.0 {
+        let last = shot
+            .last_frame
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| first.clone());
+        let t = 84.0;
+        draw_inspector_thumb(
+            app,
+            ui,
+            &shot.id,
+            "last-gen",
+            well.right() - t - 10.0,
+            well.bottom() - t - 10.0,
+            t,
+            &last,
+            crate::i18n::tr(lang, "Last frame"),
+            31,
+        );
+    }
+}
+
+/// Right column: editable prompt, first/last-frame selectors (the FL2VA core
+/// interaction from problem 4), preview thumbnails and the Generate button.
+fn gen_prompt(
+    app: &mut H3App,
+    ui: &mut egui::Ui,
+    shot_id: &str,
+    shot: &crate::state::Shot,
+    rect: Rect,
+    is_fl2va: bool,
+) {
+    let lang = app.lang();
+    let pad = 16.0;
+    let x = rect.left() + pad;
+    let inner_w = rect.width() - 2.0 * pad;
+    let mut y = rect.top() + pad + 4.0;
+
+    ui.painter().text(
+        egui::pos2(x, y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(lang, "PROMPT"),
+        FontId::new(12.0, FontFamily::Proportional),
+        color::text(),
+    );
+    y += 22.0;
+
     let input_images = app.input_images.clone();
+    // Snapshot fps before the mutable borrow of app.local below.
+    let fps = app.local.project().map(|p| p.fps).unwrap_or(24);
     let mut changed = false;
     {
-        let Some(shot) = app.local.shot_mut(shot_id) else {
+        let Some(shot_mut) = app.local.shot_mut(shot_id) else {
             return;
         };
-        let prompt_rect = Rect::from_min_size(
-            egui::pos2(rect.left() + 16.0, rect.top() + 52.0),
-            egui::vec2((rect.width() - 48.0) * 0.66, 46.0),
-        );
+        let prompt_h = 110.0;
+        let pr = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, prompt_h));
         let resp = ui.put(
-            prompt_rect,
-            egui::TextEdit::multiline(&mut shot.prompt)
-                .desired_rows(2)
-                .font(FontId::new(11.0, FontFamily::Proportional)),
+            pr,
+            egui::TextEdit::multiline(&mut shot_mut.prompt)
+                .desired_rows(4)
+                .font(FontId::new(11.0, FontFamily::Proportional))
+                .hint_text(crate::i18n::tr(lang, "Describe the shot…")),
         );
         if resp.changed() {
             changed = true;
         }
+        y += prompt_h + 14.0;
 
-        let combo_rect = Rect::from_min_size(
-            egui::pos2(rect.left() + 16.0, rect.top() + 114.0),
-            egui::vec2((rect.width() - 48.0) * 0.45, 22.0),
+        ui.painter().text(
+            egui::pos2(x, y),
+            Align2::LEFT_CENTER,
+            &format!(
+                "{}  {}s   ·   FPS  {}",
+                crate::i18n::tr(lang, "Duration"),
+                shot_mut.duration,
+                fps
+            ),
+            FontId::new(10.5, FontFamily::Proportional),
+            color::text2(),
         );
-        let before = shot.reference_image.clone();
+        y += 18.0;
+
+        ui.painter().text(
+            egui::pos2(x, y),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr(lang, "Reference image (first frame)"),
+            FontId::new(10.0, FontFamily::Proportional),
+            color::text2(),
+        );
+        y += 16.0;
+        let combo_h = 24.0;
+        let cr = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, combo_h));
+        let before = shot_mut.reference_image.clone();
         let mut sel = before.clone();
         let sel_text = sel
             .clone()
             .unwrap_or_else(|| "(default — first input)".to_string());
-        let mut combo_ui = ui.new_child(
+        let mut cui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(combo_rect)
+                .max_rect(cr)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         egui::ComboBox::from_id_salt(ui.id().with(("ref-combo", shot_id)))
             .selected_text(sel_text)
-            .show_ui(&mut combo_ui, |ui| {
+            .show_ui(&mut cui, |ui| {
                 ui.selectable_value(&mut sel, None, "(default — first input)");
                 for img in &input_images {
                     ui.selectable_value(&mut sel, Some(img.clone()), img.as_str());
                 }
             });
         if sel != before {
-            shot.reference_image = sel;
+            shot_mut.reference_image = sel;
             changed = true;
+        }
+        y += combo_h + 12.0;
+
+        if is_fl2va {
+            ui.painter().text(
+                egui::pos2(x, y),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr(lang, "Reference image (last frame)"),
+                FontId::new(10.0, FontFamily::Proportional),
+                color::text2(),
+            );
+            y += 16.0;
+            let lr = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, combo_h));
+            let before_last = shot_mut.last_frame.clone();
+            let mut sel_last = before_last.clone();
+            let sel_last_text = sel_last.clone().unwrap_or_else(|| {
+                crate::i18n::tr(lang, "(default — same as first frame)").to_string()
+            });
+            let mut lui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(lr)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            egui::ComboBox::from_id_salt(ui.id().with(("last-combo", shot_id)))
+                .selected_text(sel_last_text)
+                .show_ui(&mut lui, |ui| {
+                    ui.selectable_value(
+                        &mut sel_last,
+                        None,
+                        crate::i18n::tr(lang, "(default — same as first frame)"),
+                    );
+                    for img in &input_images {
+                        ui.selectable_value(&mut sel_last, Some(img.clone()), img.as_str());
+                    }
+                });
+            if sel_last != before_last {
+                shot_mut.last_frame = sel_last;
+                changed = true;
+            }
+            y += combo_h + 12.0;
         }
     }
     if changed {
         app.local.save();
     }
 
-    // Generate button (drawn outside the mutable borrow so we can call submit_shot).
-    let btn_rect =
-        Rect::from_min_size(egui::pos2(rect.right() - 110.0, rect.top() + 114.0), egui::vec2(94.0, 26.0));
-    let btn_resp = ui.interact(btn_rect, ui.id().with(("inspector-gen", shot_id)), Sense::click());
+    if let Some(s) = app.local.shot(shot_id).map(|(_, _, s)| s.clone()) {
+        let first = s
+            .reference_image
+            .clone()
+            .or_else(|| app.input_images.first().cloned())
+            .unwrap_or_else(|| "OK_033_00000.png".to_string());
+        let last = s
+            .last_frame
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| first.clone());
+        let t = 60.0;
+        let gap = 10.0;
+        draw_inspector_thumb(
+            app,
+            ui,
+            shot_id,
+            "first",
+            x,
+            y,
+            t,
+            &first,
+            crate::i18n::tr(lang, "First"),
+            11,
+        );
+        if is_fl2va {
+            draw_inspector_thumb(
+                app,
+                ui,
+                shot_id,
+                "last",
+                x + t + gap,
+                y,
+                t,
+                &last,
+                crate::i18n::tr(lang, "Last"),
+                13,
+            );
+        }
+        y += t + 12.0;
+    }
+
+    let gen_h = 34.0;
+    let gen_rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, gen_h));
     let disabled = shot.status == crate::state::ShotStatus::Running
         || shot.status == crate::state::ShotStatus::Queued;
     ui.painter().rect_filled(
-        btn_rect,
-        6.0,
+        gen_rect,
+        8.0,
         if disabled { color::text3() } else { color::indigo() },
     );
+    let gresp = ui.interact(
+        gen_rect,
+        ui.id().with(("gen-video", shot_id)),
+        Sense::click(),
+    );
     ui.painter().text(
-        btn_rect.center(),
+        gen_rect.center(),
         Align2::CENTER_CENTER,
-        crate::i18n::tr(lang, "Generate"),
-        FontId::new(10.0, FontFamily::Proportional),
+        crate::i18n::tr(lang, "Generate Video"),
+        FontId::new(11.0, FontFamily::Proportional),
         Color32::WHITE,
     );
-    if btn_resp.clicked() && !disabled {
-        let graph = build_shot_graph(app, &shot);
-        let label = format!("Shot {:02} · {}", shot.number, shot.title);
-        app.submit_shot(shot_id, graph, &label);
-        app.nav_to(Screen::Queue);
+    if gresp.clicked() && !disabled {
+        app.run_pending_shot_id = Some(shot_id.to_string());
+        app.run_return_screen = Screen::Storyboard;
+        app.nav_to(Screen::ShotRun);
+    }
+    y += gen_h + 10.0;
+
+    match shot.status {
+        crate::state::ShotStatus::Running | crate::state::ShotStatus::Queued => {
+            let ratio = shot_progress(app, ui, shot);
+            let bar = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, 8.0));
+            widgets::progress_bar(ui, bar, ratio, color::indigo(), 4.0);
+            y += 14.0;
+            ui.painter().text(
+                egui::pos2(x, y),
+                Align2::LEFT_CENTER,
+                if shot.status == crate::state::ShotStatus::Running {
+                    crate::i18n::tr(lang, "running…")
+                } else {
+                    crate::i18n::tr(lang, "queued…")
+                },
+                FontId::new(10.0, FontFamily::Proportional),
+                color::text2(),
+            );
+        }
+        crate::state::ShotStatus::Done => {
+            if let Some(out) = shot.output.as_deref() {
+                let tr_rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(inner_w, 16.0));
+                let tresp = ui.interact(
+                    tr_rect,
+                    ui.id().with(("gen-out", shot_id)),
+                    Sense::click(),
+                );
+                let col = if tresp.hovered() {
+                    color::indigo()
+                } else {
+                    color::text3()
+                };
+                ui.painter().text(
+                    tr_rect.min,
+                    Align2::LEFT_CENTER,
+                    &format!("↳ {}", out),
+                    FontId::new(9.5, FontFamily::Monospace),
+                    col,
+                );
+                if tresp.clicked() {
+                    app.open_viewer(
+                        crate::media::ViewerSource::Output(out.to_string()),
+                        out.to_string(),
+                        crate::media::kind_from_name(out),
+                    );
+                }
+                y += 18.0;
+            }
+            ui.painter().text(
+                egui::pos2(x, y),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr(lang, "Generation complete"),
+                FontId::new(10.0, FontFamily::Proportional),
+                color::teal(),
+            );
+        }
+        _ => {
+            let last_missing = shot
+                .last_frame
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if is_fl2va && last_missing {
+                ui.painter().text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    crate::i18n::tr(lang, "⚠ last frame not set — will reuse first frame"),
+                    FontId::new(9.5, FontFamily::Proportional),
+                    Color32::from_rgb(0xE5, 0xAD, 0x59),
+                );
+            } else {
+                ui.painter().text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    crate::i18n::tr(lang, "Ready — press Generate Video"),
+                    FontId::new(10.0, FontFamily::Proportional),
+                    color::text2(),
+                );
+            }
+        }
+    }
+}
+
+/// Draw a square first/last-frame preview thumbnail in the inspector. Loads
+/// the image from the server (with a placeholder until it arrives) and opens
+/// the media viewer on click.
+fn draw_inspector_thumb(
+    app: &mut H3App,
+    ui: &mut egui::Ui,
+    shot_id: &str,
+    which: &'static str,
+    x: f32,
+    y: f32,
+    size: f32,
+    filename: &str,
+    label: &str,
+    seed: u32,
+) {
+    let rect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(size, size));
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("insp-thumb", shot_id, which)),
+        Sense::click(),
+    );
+    ui.painter().rect_filled(rect, 8.0, color::card());
+
+    let well = Rect::from_min_size(
+        egui::pos2(rect.left() + 3.0, rect.top() + 3.0),
+        egui::vec2(size - 6.0, size - 6.0),
+    );
+    // Embed the filename in the key so that switching first/last frame to a
+    // different image produces a fresh key → the texture cache re-fetches
+    // instead of serving the stale image previously cached under this slot.
+    let key = format!("insp-{}-{}|{}", shot_id, which, filename);
+    app.request_image_bytes(&key, filename);
+    if let Some(tex) = app.textures.peek(&key) {
+        ui.painter().image(
+            tex.id(),
+            well,
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        crate::placeholder::bamboo_scene(ui, well, seed);
+    }
+
+    // Caption strip inside the bottom of the thumbnail.
+    let cap_h = 16.0;
+    let cap_rect = Rect::from_min_size(
+        egui::pos2(well.left(), well.bottom() - cap_h),
+        egui::vec2(well.width(), cap_h),
+    );
+    ui.painter()
+        .rect_filled(cap_rect, 0.0, Color32::from_rgba_premultiplied(0, 0, 0, 150));
+    ui.painter().text(
+        cap_rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(9.0, FontFamily::Proportional),
+        Color32::WHITE,
+    );
+
+    let border = if resp.hovered() {
+        color::indigo()
+    } else {
+        color::border()
+    };
+    ui.painter()
+        .rect_stroke(rect, 8.0, Stroke::new(1.0, border), StrokeKind::Middle);
+
+    if resp.clicked() {
+        app.open_viewer(
+            crate::media::ViewerSource::Input(filename.to_string()),
+            filename.to_string(),
+            crate::media::MediaKind::Image,
+        );
     }
 }
 
@@ -369,7 +839,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     let lang = app.lang();
     let project = app.local.project().cloned();
     let scene = project.as_ref().and_then(|p| p.scenes.first().cloned());
-    let (Some(project), Some(scene)) = (project, scene) else {
+    let (Some(_project), Some(scene)) = (project, scene) else {
         return;
     };
     let selected_shot_id = app.local.selected_shot_id.clone();
@@ -439,50 +909,14 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
     ui.add_space(12.0);
 
-    // 4×2 grid — each row drawn as a horizontal flow
-    let mut clicked_id = None;
-    let mut generate_id = None;
-
-    let col_w = (ui.available_width() - 3.0 * 12.0) / 4.0;
-    for row in 0..2 {
-        ui.horizontal(|ui| {
-            for col in 0..4 {
-                let idx = row * 4 + col;
-                let shot = scene.shots.get(idx);
-                let (clicked, generated) = draw_shot_card(app, ui, shot, 3 + idx as u32, col_w);
-                if let Some(s) = shot {
-                    if clicked {
-                        clicked_id = Some(s.id.clone());
-                    }
-                    if generated {
-                        generate_id = Some(s.id.clone());
-                    }
-                }
-                ui.add_space(12.0);
-            }
-        });
-        ui.add_space(12.0);
-    }
-
-    // Inspector for the selected shot (editable prompt + reference image).
+    // Three-column generation studio for the selected shot (SHOT CONTEXT /
+    // VIDEO PREVIEW / PROMPT) — mirrors H3_Studio_Design/06-generation-fl2va.svg.
+    // Shots are switched via the timeline strip above; the shot-card grid was
+    // removed so its vertical space goes to this panel (which fills the viewport).
     if let Some(id) = selected_shot_id.as_ref() {
-        draw_shot_inspector(app, ui, id);
+        draw_generation_panel(app, ui, id);
     }
     ui.add_space(12.0);
-
-    if let Some(id) = clicked_id {
-        app.local.selected_shot_id = Some(id);
-        app.local.save();
-    }
-    if let Some(id) = generate_id {
-        // Real submission — build the graph from the shot and submit to the server.
-        if let Some(shot) = app.local.shot(&id).map(|(_, _, s)| s.clone()) {
-            let graph = build_shot_graph(app, &shot);
-            let label = format!("Shot {:02} · {}", shot.number, shot.title);
-            app.submit_shot(&id, graph, &label);
-        }
-        app.nav_to(Screen::Queue);
-    }
 }
 
 fn status_tone(status: crate::state::ShotStatus) -> widgets::Tone {
@@ -494,12 +928,3 @@ fn status_tone(status: crate::state::ShotStatus) -> widgets::Tone {
     }
 }
 
-fn status_label(lang: crate::i18n::Lang, status: crate::state::ShotStatus) -> &'static str {
-    match status {
-        crate::state::ShotStatus::Done => crate::i18n::tr(lang, "Done"),
-        crate::state::ShotStatus::Running => crate::i18n::tr(lang, "Running"),
-        crate::state::ShotStatus::Queued => crate::i18n::tr(lang, "Queued"),
-        crate::state::ShotStatus::Pending => crate::i18n::tr(lang, "Pending"),
-        crate::state::ShotStatus::Failed => crate::i18n::tr(lang, "Failed"),
-    }
-}

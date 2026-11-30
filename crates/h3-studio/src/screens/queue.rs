@@ -277,22 +277,51 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
             egui::vec2(72.0, 28.0),
         );
         let btn_resp = ui.interact(btn_rect, ui.id().with(("queue-btn", idx)), egui::Sense::click());
-        ui.painter().rect_filled(
-            btn_rect,
-            6.0f32,
-            if btn_resp.hovered() { color::card() } else { Color32::TRANSPARENT },
-        );
-        ui.painter()
-            .rect_stroke(btn_rect, 6.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
+        // Active rows (Running / Queued) show a destructive Stop button;
+        // finished rows keep the Logs action.
+        let active = row.status == RowStatus::Running || row.status == RowStatus::Queued;
+        let (fill, label, label_col, stroke) = if active {
+            let hov = btn_resp.hovered();
+            (
+                if hov {
+                    Color32::from_rgb(0xC0, 0x39, 0x2B)
+                } else {
+                    Color32::from_rgb(0xA9, 0x32, 0x26)
+                },
+                tr(lang, "Stop"),
+                Color32::WHITE,
+                false,
+            )
+        } else {
+            (
+                if btn_resp.hovered() {
+                    color::card()
+                } else {
+                    Color32::TRANSPARENT
+                },
+                tr(lang, "Logs"),
+                color::text(),
+                true,
+            )
+        };
+        ui.painter().rect_filled(btn_rect, 6.0f32, fill);
+        if stroke {
+            ui.painter()
+                .rect_stroke(btn_rect, 6.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
+        }
         ui.painter().text(
             btn_rect.center(),
             Align2::CENTER_CENTER,
-            tr(lang, "Logs"),
+            label,
             FontId::new(10.0, FontFamily::Proportional),
-            color::text(),
+            label_col,
         );
         if btn_resp.clicked() {
-            app.set_toast(tf(lang, "Showing logs for {} · {}", &[&row.id, &row.label]));
+            if active {
+                app.stop_prompt(&row.prompt_id, row.status == RowStatus::Running);
+            } else {
+                app.set_toast(tf(lang, "Showing logs for {} · {}", &[&row.id, &row.label]));
+            }
         }
 
         y += row_h;

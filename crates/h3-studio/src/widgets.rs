@@ -122,6 +122,36 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str, w: f32, h: f32) -> bool {
     button(ui, text, w, h, color::card(), color::text(), false)
 }
 
+/// Draw a filled primary button at an explicit rect — for panels laid out with
+/// the painter instead of the flow. Returns true on click.
+pub fn primary_button_at(ui: &mut egui::Ui, rect: Rect, text: &str) -> bool {
+    button_at(ui, rect, text, color::indigo(), color::on_accent())
+}
+
+fn button_at(ui: &mut egui::Ui, rect: Rect, text: &str, fill: Color32, text_color: Color32) -> bool {
+    let response = ui.interact(rect, ui.id().with(("btn-at", text)), egui::Sense::click());
+    let painter = ui.painter();
+    let hover = response.hovered();
+    let pressed = response.dragged();
+    let fill = if pressed {
+        fill.linear_multiply(0.85)
+    } else if hover {
+        fill.linear_multiply(1.12)
+    } else {
+        fill
+    };
+    painter.rect_filled(rect, 8.0, fill);
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, fill.linear_multiply(0.9)), StrokeKind::Middle);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(12.0, FontFamily::Proportional),
+        text_color,
+    );
+    response.clicked()
+}
+
 /// Progress bar with accent fill.
 pub fn progress_bar(ui: &mut egui::Ui, rect: Rect, frac: f32, fill: Color32, height: f32) {
     let painter = ui.painter();

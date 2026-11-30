@@ -22,6 +22,9 @@ pub enum Screen {
     Cinematic,
     MultiView,
     Combined,
+    /// Single-shot run screen: review first/last frame + prompt, press Run to
+    /// submit, Back to return to the storyboard, or Stop while running.
+    ShotRun,
 }
 
 impl Screen {
@@ -42,6 +45,7 @@ impl Screen {
             "cinematic" | "cine" => Screen::Cinematic,
             "multiview" | "multi-view" | "4view" | "turnaround" => Screen::MultiView,
             "combined" | "pipeline" | "chain" => Screen::Combined,
+            "shot-run" | "run" | "shotrun" => Screen::ShotRun,
             _ => return None,
         })
     }
@@ -62,6 +66,7 @@ impl Screen {
             Screen::Cinematic => "Cinematic from Reference",
             Screen::MultiView => "Multi-View Turnaround",
             Screen::Combined => "Combined Pipeline",
+            Screen::ShotRun => "Shot Run",
         }
     }
 
@@ -81,6 +86,7 @@ impl Screen {
             Screen::Cinematic => "参卡图 → 电影画质 · reference-locked cinematic still · mock preview",
             Screen::MultiView => "人物 → 4 视图 · save merged 2×2 or each view individually · mock preview",
             Screen::Combined => "去背景 → 4 视图 chained · cinematic runs in parallel · mock overview",
+            Screen::ShotRun => "Review first/last frame + prompt, then run",
         }
     }
 
@@ -96,6 +102,7 @@ impl Screen {
             Screen::Gpu => NavTab::Gpu,
             Screen::Review => NavTab::Review,
             Screen::Export => NavTab::Export,
+            Screen::ShotRun => NavTab::Storyboard,
         })
     }
 }
@@ -322,11 +329,17 @@ pub struct H3App {
     pub textures: TextureCache,
     pub pending_inputs: std::collections::HashSet<String>,
     pub toast: Option<(ToastKind, String, std::time::Instant)>,
+    /// Modal reference-material viewer (image / audio / video).
+    pub viewer: crate::viewer::Viewer,
     pub initialized: bool,
     pub multiview_save_as: crate::workflows::SaveAs,
     pub studio_mode: crate::screens::studio::StudioMode,
     pub studio_prompt: String,
     pub cine_prompt: String,
+    /// Shot id opened in the run screen that hasn't been submitted yet.
+    pub run_pending_shot_id: Option<String>,
+    /// Screen to return to when the run screen's Back button is pressed.
+    pub run_return_screen: Screen,
 
     /// Transient, in-memory UI selections/toggles (not persisted).
     pub ui: crate::ui_state::UiState,
@@ -419,11 +432,14 @@ impl H3App {
             textures: TextureCache::new(),
             pending_inputs: std::collections::HashSet::new(),
             toast: None,
+            viewer: crate::viewer::Viewer::default(),
             initialized: false,
             multiview_save_as: crate::workflows::SaveAs::Merged,
             studio_mode: crate::screens::studio::StudioMode::default(),
             studio_prompt: String::new(),
             cine_prompt: String::new(),
+            run_pending_shot_id: None,
+            run_return_screen: Screen::Storyboard,
             ui: crate::ui_state::UiState {
                 new_project_aspect: "16:9".into(),
                 new_project_style: "Cinematic Wuxia".into(),
@@ -460,6 +476,29 @@ impl H3App {
         self.toast = Some((ToastKind::Warning, msg.into(), std::time::Instant::now()));
     }
 
+    /// Open the modal reference-material viewer for an input image, asset, or
+    /// output. Bytes are fetched off-thread; the viewer polls the channel each
+    /// frame. Assigning drops any previously-open viewer (stopping playback).
+    pub fn open_viewer(
+        &mut self,
+        source: crate::media::ViewerSource,
+        name: String,
+        kind: crate::media::MediaKind,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        let client = self.client.clone();
+        let src = source.clone();
+        std::thread::spawn(move || {
+            let res = match &src {
+                crate::media::ViewerSource::Input(f) => client.view_input_image(f),
+                crate::media::ViewerSource::Asset(p) => client.view_asset(p),
+                crate::media::ViewerSource::Output(f) => client.view_output_image(f),
+            };
+            let _ = tx.send(res);
+        });
+        self.viewer = crate::viewer::Viewer::open(source, name, kind, rx);
+    }
+
     pub fn toast_error(&mut self, msg: impl Into<String>) {
         self.toast = Some((ToastKind::Error, msg.into(), std::time::Instant::now()));
     }
@@ -493,6 +532,140 @@ impl H3App {
             self.local.save();
         }
         self.submit_workflow_inner(graph, label, Some(shot_id.to_string()));
+    }
+
+    /// Build the shot's workflow graph and submit it to the server. Called from
+    /// the run screen's Run button — the storyboard only navigates here, it does
+    /// not submit directly, so the user can review first/last frame + prompt.
+    pub fn run_shot(&mut self, shot_id: &str) {
+        let Some(shot) = self.local.shot(shot_id).map(|(_, _, s)| s.clone()) else {
+            return;
+        };
+        let graph = crate::screens::build_shot_graph(self, &shot);
+        let label = format!("Shot {:02} · {}", shot.number, shot.title);
+        self.submit_shot(shot_id, graph, &label);
+        // Optimistically mark Queued so the run screen flips to the
+        // progress/Stop view immediately, before the async job result arrives.
+        if let Some(shot) = self.local.shot_mut(shot_id) {
+            if shot.status != crate::state::ShotStatus::Running {
+                shot.status = crate::state::ShotStatus::Queued;
+            }
+            self.local.save();
+        }
+        self.run_pending_shot_id = None;
+    }
+
+    /// Stop a single shot's job: interrupt it if it is running, or remove it
+    /// from the pending queue if it has not started. Marks the shot Failed
+    /// locally so the UI reflects the stop before the server confirms.
+    pub fn stop_shot(&mut self, shot_id: &str) {
+        let (pid, status) = match self.local.shot(shot_id) {
+            Some((_, _, s)) => (s.prompt_id.clone(), s.status),
+            None => return,
+        };
+        let lang = self.lang();
+        let Some(pid) = pid else {
+            if let Some(shot) = self.local.shot_mut(shot_id) {
+                shot.status = crate::state::ShotStatus::Failed;
+                self.local.save();
+            }
+            self.run_pending_shot_id = None;
+            self.toast_warning(crate::i18n::tr(lang, "Job stopped"));
+            return;
+        };
+        let client = self.client.clone();
+        let pid_t = pid.clone();
+        let is_running = status == crate::state::ShotStatus::Running;
+        std::thread::spawn(move || {
+            if is_running {
+                let _ = client.interrupt();
+            } else {
+                let _ = client.delete_queue(&[pid_t.clone()]);
+            }
+        });
+        if let Some(shot) = self.local.shot_mut(shot_id) {
+            shot.status = crate::state::ShotStatus::Failed;
+            self.local.save();
+        }
+        self.ws_progress.remove(&pid);
+        self.ws_node.remove(&pid);
+        self.push_log(format!("[{}] stopped by user", short_id(&pid)));
+        self.toast_warning(crate::i18n::tr(lang, "Job stopped"));
+    }
+
+    /// Stop every active job: interrupt whatever is currently running and delete
+    /// all pending queue entries. Backs the "Pause All" button in the queue
+    /// screen (the server has no pause primitive, so this is a hard stop).
+    pub fn stop_all_jobs(&mut self) {
+        let ids = |key: &str| -> Vec<String> {
+            self.queue
+                .get(key)
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.get("prompt_id").and_then(|x| x.as_str()).map(String::from))
+                .collect()
+        };
+        let running = ids("queue_running");
+        let pending = ids("queue_pending");
+        let lang = self.lang();
+        if running.is_empty() && pending.is_empty() {
+            self.set_toast(crate::i18n::tr(lang, "No active jobs to stop"));
+            return;
+        }
+        let client = self.client.clone();
+        let pending_t = pending.clone();
+        let has_running = !running.is_empty();
+        std::thread::spawn(move || {
+            if has_running {
+                let _ = client.interrupt();
+            }
+            if !pending_t.is_empty() {
+                let _ = client.delete_queue(&pending_t);
+            }
+        });
+        let all: Vec<String> = running.into_iter().chain(pending).collect();
+        for pid in &all {
+            let shot_id = self.local.shot_by_prompt(pid).map(|(_, _, s)| s.id.clone());
+            if let Some(id) = shot_id {
+                if let Some(shot) = self.local.shot_mut(&id) {
+                    shot.status = crate::state::ShotStatus::Failed;
+                }
+            }
+            self.ws_progress.remove(pid);
+            self.ws_node.remove(pid);
+            self.push_log(format!("[{}] stopped by user", short_id(pid)));
+        }
+        self.local.save();
+        self.toast_warning(crate::i18n::tr(lang, "All jobs stopped"));
+    }
+
+    /// Stop a job by its prompt_id. `running` selects `/interrupt` (currently
+    /// executing) vs. queue deletion (pending). Backs the per-row Stop button
+    /// in the queue screen. Marks any correlated shot Failed so the UI updates
+    /// before the server confirms.
+    pub fn stop_prompt(&mut self, pid: &str, running: bool) {
+        let client = self.client.clone();
+        let pid_t = pid.to_string();
+        std::thread::spawn(move || {
+            if running {
+                let _ = client.interrupt();
+            } else {
+                let _ = client.delete_queue(&[pid_t.clone()]);
+            }
+        });
+        let shot_id = self.local.shot_by_prompt(pid).map(|(_, _, s)| s.id.clone());
+        if let Some(id) = shot_id {
+            if let Some(shot) = self.local.shot_mut(&id) {
+                shot.status = crate::state::ShotStatus::Failed;
+            }
+        }
+        self.local.save();
+        self.ws_progress.remove(pid);
+        self.ws_node.remove(pid);
+        self.push_log(format!("[{}] stopped by user", short_id(pid)));
+        let lang = self.lang();
+        self.toast_warning(crate::i18n::tr(lang, "Job stopped"));
     }
 
     fn submit_workflow_inner(
@@ -1291,12 +1464,12 @@ impl H3App {
                 }
             }
             Screen::Storyboard => {
-                if widgets::outline_button(ui, tr(lang, "⌘S · Add Shot"), 170.0, 36.0) {
+                if widgets::outline_button(ui, tr(lang, "Add Shot"), 170.0, 36.0) {
                     self.set_toast(tr(lang, "Shot editor — coming soon"));
                 }
             }
             Screen::Characters => {
-                if widgets::outline_button(ui, tr(lang, "⌘N · New Character"), 200.0, 36.0) {
+                if widgets::outline_button(ui, tr(lang, "New Character"), 200.0, 36.0) {
                     self.set_toast(tr(lang, "New character — coming soon"));
                 }
             }
@@ -1307,9 +1480,10 @@ impl H3App {
             }
             Screen::Queue => {
                 if widgets::outline_button(ui, tr(lang, "Pause All"), 170.0, 36.0) {
-                    self.set_toast(tr(lang, "Pause — coming soon"));
+                    self.stop_all_jobs();
                 }
             }
+            Screen::ShotRun => {}
             Screen::Review => {
                 if widgets::primary_button(ui, tr(lang, "Approve Shot"), 170.0, 36.0) {
                     self.toast_success(tr(lang, "Shot approved (demo)"));
@@ -1326,13 +1500,13 @@ impl H3App {
                 }
             }
             Screen::RemoveBg | Screen::Cinematic | Screen::MultiView | Screen::Combined => {
-                if widgets::outline_button(ui, tr(lang, "⌫ Characters"), 170.0, 36.0) {
+                if widgets::outline_button(ui, tr(lang, "Characters"), 170.0, 36.0) {
                     self.nav_to(Screen::Characters);
                 }
             }
             Screen::Projects => {}
             Screen::Studio => {
-                let label = if self.studio_mode == crate::screens::studio::StudioMode::Fl2VA { "⌘↵ switch to Ref2VA" } else { "⌘↵ switch to FL2VA" };
+                let label = if self.studio_mode == crate::screens::studio::StudioMode::Fl2VA { "switch to Ref2VA" } else { "switch to FL2VA" };
                 let label = tr(lang, label);
                 if widgets::outline_button(ui, label, 200.0, 36.0) {
                     use crate::screens::studio::StudioMode;
@@ -1482,5 +1656,9 @@ impl eframe::App for H3App {
                     });
                 });
         }
+
+        // Modal reference-material viewer (image / audio / video) — drawn as a
+        // topmost overlay after everything else, like the toast.
+        crate::viewer::draw(self, ctx);
     }
 }

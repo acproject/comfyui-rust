@@ -16,8 +16,13 @@ fn click_pill(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, active: 
 }
 
 pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
-    use crate::i18n::{tr, tf};
     let lang = app.lang();
+    // 18px left gutter is applied centrally in crate::screens::draw.
+    draw_content(app, ui, lang);
+}
+
+fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
+    use crate::i18n::{tr, tf};
     // Intro line
     ui.colored_label(color::text3(), tr(lang, "Drag & drop to import · assign reference roles explicitly"));
     ui.add_space(14.0);
@@ -119,24 +124,63 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
             // asset grid — 3 cols × 2 rows. Real server assets first; if the
             // server has none, fill the grid with mock cards so the layout is
-            // always populated (matches the design mockup).
+            // always populated (matches the design mockup). The type/role
+            // filter pills in the left column actually filter this list.
             let grid_w = (ui.available_width() - 2.0 * 12.0) / 3.0;
             let assets = app.assets.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
-            struct Card { key: String, name: String, role: String, accent: Color32, rel_path: String, audio: bool }
-            let mut cards: Vec<Card> = Vec::new();
-            for (i, asset) in assets.iter().take(6).enumerate() {
-                let role = asset.get("asset_type").and_then(|t| t.as_str()).unwrap_or("image").to_string();
-                cards.push(Card {
-                    key: format!("asset-{}", i),
-                    name: asset.get("name").and_then(|v| v.as_str()).unwrap_or("asset").to_string(),
-                    role: role.clone(),
-                    accent: accent_of_type(&role),
-                    rel_path: asset.get("relative_path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    audio: false,
-                });
+            struct Card {
+                key: String,
+                name: String,
+                role: String,
+                accent: Color32,
+                rel_path: String,
+                audio: bool,
+                asset_type: String,
+                tags: Vec<String>,
             }
-            if cards.is_empty() {
+
+            // Candidate cards: real server assets when present, otherwise mock
+            // placeholders. (Mocks are only used when the server has nothing,
+            // so an active filter that matches nothing shows an empty state
+            // rather than falling back to mocks.)
+            let mut candidates: Vec<Card> = Vec::new();
+            if !assets.is_empty() {
+                for (i, asset) in assets.iter().enumerate() {
+                    let at = asset
+                        .get("asset_type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    let tags: Vec<String> = asset
+                        .get("tags")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    candidates.push(Card {
+                        key: format!("asset-{}", i),
+                        name: asset
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("asset")
+                            .to_string(),
+                        role: at.clone(),
+                        accent: accent_of_type(&at),
+                        rel_path: asset
+                            .get("relative_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        audio: at == "audio",
+                        asset_type: at,
+                        tags,
+                    });
+                }
+            } else {
                 let mock: [(&str, &str); 6] = [
                     ("bamboo_forest.png", "Environment"),
                     ("xiao_mei_front.png", "Character"),
@@ -146,22 +190,51 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                     ("costume_ref.png", "Costume"),
                 ];
                 for (idx, (name, role)) in mock.iter().enumerate() {
-                    cards.push(Card {
+                    candidates.push(Card {
                         key: format!("mock-{}", idx),
                         name: (*name).to_string(),
                         role: tr(lang, role).to_string(),
                         accent: if idx % 2 == 0 { color::teal() } else { color::indigo() },
                         rel_path: String::new(),
                         audio: role.contains("Audio"),
+                        asset_type: asset_type_of_name(name).to_string(),
+                        tags: vec![(*role).to_string()],
                     });
                 }
             }
+
+            // Apply the active type / role filters, then cap to the 3×2 grid.
+            let type_filter = app.ui.asset_type_filter.clone();
+            let role_filter = app.ui.asset_role_filter.clone();
+            let mut cards: Vec<Card> = candidates
+                .into_iter()
+                .filter(|c| {
+                    type_matches(&type_filter, &c.asset_type)
+                        && role_matches(&role_filter, &c.tags)
+                })
+                .collect();
+            cards.truncate(6);
 
             // Kick off texture loads for real assets (outside the row borrow).
             for card in &cards {
                 if !card.rel_path.is_empty() && app.textures.peek(&card.key).is_none() {
                     app.request_asset_bytes(&card.key, &card.rel_path);
                 }
+            }
+
+            // Empty state when the active filters match nothing.
+            if cards.is_empty() {
+                let (empty, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 120.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().text(
+                    empty.center(),
+                    Align2::CENTER_CENTER,
+                    tr(lang, "No assets match the current filters"),
+                    FontId::new(12.0, FontFamily::Proportional),
+                    color::text3(),
+                );
             }
 
             let mut picked_asset: Option<String> = None;
@@ -191,7 +264,19 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                         }
                         ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 40.0), Align2::LEFT_CENTER, &truncate(&card.name, 26), FontId::new(11.0, FontFamily::Proportional), color::text());
                         ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 22.0), Align2::LEFT_CENTER, &card.role, FontId::new(9.5, FontFamily::Proportional), color::text2());
-                        if response.clicked() { picked_asset = Some(card.key.clone()); }
+                        if response.clicked() {
+                            picked_asset = Some(card.key.clone());
+                            // Real assets (have a server path) open in the media
+                            // viewer; mock placeholders only get selected.
+                            if !card.rel_path.is_empty() {
+                                let kind = crate::media::kind_from_name(&card.name);
+                                app.open_viewer(
+                                    crate::media::ViewerSource::Asset(card.rel_path.clone()),
+                                    card.name.clone(),
+                                    kind,
+                                );
+                            }
+                        }
                         ui.add_space(12.0);
                     }
                 });
@@ -203,6 +288,36 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+/// Map a mock filename to its server `asset_type` string ("image"/"video"/"audio").
+fn asset_type_of_name(name: &str) -> &'static str {
+    match crate::media::kind_from_name(name) {
+        crate::media::MediaKind::Video => "video",
+        crate::media::MediaKind::Audio => "audio",
+        _ => "image",
+    }
+}
+
+/// Does the asset's type satisfy the active type filter pill?
+/// Filter values are the English pill keys ("" = All, "Images"/"Video"/"Audio").
+fn type_matches(filter: &str, asset_type: &str) -> bool {
+    match filter {
+        "" => true,
+        "Images" => asset_type == "image",
+        "Video" => asset_type == "video",
+        "Audio" => asset_type == "audio",
+        _ => true,
+    }
+}
+
+/// Does the asset carry the active role filter in its `tags`? (Role is
+/// user-assigned via tags; empty filter = All.)
+fn role_matches(filter: &str, tags: &[String]) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    tags.iter().any(|t| t.eq_ignore_ascii_case(filter))
 }
 
 fn accent_of_type(asset_type: &str) -> Color32 {

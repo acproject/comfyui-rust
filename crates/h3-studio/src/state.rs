@@ -40,6 +40,10 @@ pub struct Shot {
     /// Reference / first-frame input image name (server input_images entry).
     #[serde(default)]
     pub reference_image: Option<String>,
+    /// Last-frame input image for FL2VA (server input_images entry). When unset
+    /// the first frame is reused, preserving the previous single-frame behaviour.
+    #[serde(default)]
+    pub last_frame: Option<String>,
     /// prompt_id of the last submitted generation job, used to correlate the
     /// shot with live /queue + /history + WebSocket progress.
     #[serde(default)]
