@@ -19,6 +19,7 @@ pub enum Screen {
     Review,
     Export,
     RemoveBg,
+    TextToImage,
     Cinematic,
     MultiView,
     Combined,
@@ -45,6 +46,7 @@ impl Screen {
             "cinematic" | "cine" => Screen::Cinematic,
             "multiview" | "multi-view" | "4view" | "turnaround" => Screen::MultiView,
             "combined" | "pipeline" | "chain" => Screen::Combined,
+            "text-to-image" | "text2image" | "t2i" | "txt2img" => Screen::TextToImage,
             "shot-run" | "run" | "shotrun" => Screen::ShotRun,
             _ => return None,
         })
@@ -63,6 +65,7 @@ impl Screen {
             Screen::Review => "Video Review",
             Screen::Export => "Export",
             Screen::RemoveBg => "Remove Background",
+            Screen::TextToImage => "Text to Image",
             Screen::Cinematic => "Cinematic from Reference",
             Screen::MultiView => "Multi-View Turnaround",
             Screen::Combined => "Combined Pipeline",
@@ -83,6 +86,7 @@ impl Screen {
             Screen::Review => "Bamboo Grove · S01 · Shot 002 · Sword drawn close-up · 4s",
             Screen::Export => "Bamboo Grove · 8 shots selected · project-level assembly",
             Screen::RemoveBg => "去背景 · isolate subject to transparent PNG · mock preview",
+            Screen::TextToImage => "文生图 · pure text → image with Qwen-Image 2.1 · no reference input",
             Screen::Cinematic => "参卡图 → 电影画质 · reference-locked cinematic still · mock preview",
             Screen::MultiView => "人物 → 4 视图 · save merged 2×2 or each view individually · mock preview",
             Screen::Combined => "去背景 → 4 视图 chained · cinematic runs in parallel · mock overview",
@@ -97,7 +101,7 @@ impl Screen {
             Screen::Storyboard => NavTab::Storyboard,
             Screen::Characters => NavTab::Characters,
             Screen::Assets => NavTab::Assets,
-            Screen::Studio | Screen::RemoveBg | Screen::Cinematic | Screen::MultiView | Screen::Combined => NavTab::Studio,
+            Screen::Studio | Screen::RemoveBg | Screen::TextToImage | Screen::Cinematic | Screen::MultiView | Screen::Combined => NavTab::Studio,
             Screen::Queue => NavTab::Queue,
             Screen::Gpu => NavTab::Gpu,
             Screen::Review => NavTab::Review,
@@ -176,7 +180,11 @@ pub struct PollResult {
 
 /// Which UI preview slot a generated output filename should populate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OutputSlot { Cutout, Cinematic, Multiview, None }
+pub enum OutputSlot { Cutout, Cinematic, Multiview, T2I, None }
+
+impl Default for OutputSlot {
+    fn default() -> Self { OutputSlot::None }
+}
 
 /// Message from a background workflow submission.
 #[derive(Default)]
@@ -191,6 +199,9 @@ pub struct JobResult {
     /// When this job was submitted for a storyboard shot, the shot id so the
     /// ingest path can write status + output back onto the shot.
     pub shot_id: Option<String>,
+    /// Which preview slot this submission targets (so the WS success event can
+    /// backfill `last_*` even when filename-prefix classification misses).
+    pub slot: OutputSlot,
 }
 
 /// Live progress for a running prompt_id, received over WebSocket.
@@ -209,15 +220,32 @@ pub struct AssetResult {
 
 /// Pull every saved output filename out of a /history/{prompt_id} response
 /// and classify it to a UI preview slot by its filename prefix.
-fn extract_output_files(history: &serde_json::Value, prompt_id: &str) -> Option<Vec<(OutputSlot, String)>> {
+///
+/// `expected` is a fallback: the first image whose prefix doesn't classify is
+/// assigned to `expected` (once). This keeps capture working when the server's
+/// SaveImage naming differs from the `h3_*` prefixes the classifier expects.
+fn extract_output_files(
+    history: &serde_json::Value,
+    prompt_id: &str,
+    expected: Option<OutputSlot>,
+) -> Option<Vec<(OutputSlot, String)>> {
     let outputs = history.get(prompt_id)?.get("outputs")?.as_object()?;
     let mut files = Vec::new();
+    let mut fallback_assigned = false;
     for (_node, node_out) in outputs {
         for key in ["images", "gifs", "videos"] {
             if let Some(arr) = node_out.get(key).and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(fname) = item.get("filename").and_then(|v| v.as_str()) {
-                        let slot = classify_slot(fname);
+                        let mut slot = classify_slot(fname);
+                        if slot == OutputSlot::None {
+                            if let Some(exp) = expected {
+                                if !fallback_assigned {
+                                    slot = exp;
+                                    fallback_assigned = true;
+                                }
+                            }
+                        }
                         if slot != OutputSlot::None {
                             files.push((slot, fname.to_string()));
                         }
@@ -229,6 +257,19 @@ fn extract_output_files(history: &serde_json::Value, prompt_id: &str) -> Option<
     if files.is_empty() { None } else { Some(files) }
 }
 
+/// Write a captured output filename into the matching `last_*` preview field.
+impl H3App {
+    fn apply_output_slot(&mut self, slot: OutputSlot, filename: &str) {
+        match slot {
+            OutputSlot::Cutout => self.last_cutout = Some(filename.to_string()),
+            OutputSlot::Cinematic => self.last_cinematic = Some(filename.to_string()),
+            OutputSlot::Multiview => self.last_multiview = Some(filename.to_string()),
+            OutputSlot::T2I => self.last_t2i = Some(filename.to_string()),
+            OutputSlot::None => {}
+        }
+    }
+}
+
 fn classify_slot(filename: &str) -> OutputSlot {
     if filename.starts_with("h3_bg") {
         OutputSlot::Cutout
@@ -236,6 +277,8 @@ fn classify_slot(filename: &str) -> OutputSlot {
         OutputSlot::Multiview
     } else if filename.starts_with("h3_cinematic") {
         OutputSlot::Cinematic
+    } else if filename.starts_with("h3_t2i") {
+        OutputSlot::T2I
     } else {
         OutputSlot::None
     }
@@ -325,6 +368,12 @@ pub struct H3App {
     pub last_cutout: Option<String>,
     pub last_cinematic: Option<String>,
     pub last_multiview: Option<String>,
+    pub last_t2i: Option<String>,
+    /// prompt_id → which UI preview slot a standalone workflow submission
+    /// targets. Lets the WS `execution_success` event (which carries the real
+    /// output filename) backfill `last_*` even when filename-prefix
+    /// classification misses. Consumed (removed) once the slot is set.
+    pub prompt_slots: std::collections::HashMap<String, OutputSlot>,
 
     pub textures: TextureCache,
     pub pending_inputs: std::collections::HashSet<String>,
@@ -336,6 +385,7 @@ pub struct H3App {
     pub studio_mode: crate::screens::studio::StudioMode,
     pub studio_prompt: String,
     pub cine_prompt: String,
+    pub t2i_prompt: String,
     /// Shot id opened in the run screen that hasn't been submitted yet.
     pub run_pending_shot_id: Option<String>,
     /// Screen to return to when the run screen's Back button is pressed.
@@ -431,6 +481,8 @@ impl H3App {
             last_cutout: None,
             last_cinematic: None,
             last_multiview: None,
+            last_t2i: None,
+            prompt_slots: std::collections::HashMap::new(),
             textures: TextureCache::new(),
             pending_inputs: std::collections::HashSet::new(),
             toast: None,
@@ -440,6 +492,7 @@ impl H3App {
             studio_mode: crate::screens::studio::StudioMode::default(),
             studio_prompt: String::new(),
             cine_prompt: String::new(),
+            t2i_prompt: String::new(),
             run_pending_shot_id: None,
             run_return_screen: Screen::Storyboard,
             workflow_return: Screen::Characters,
@@ -455,6 +508,8 @@ impl H3App {
                     .map(|s| s.to_string())
                     .collect(),
                 review_version: 1,
+                asset_page: 1,
+                asset_page_size: 12,
                 ..Default::default()
             },
             screenshot_path: std::env::var("H3_SCREENSHOT_TO").ok(),
@@ -520,8 +575,8 @@ impl H3App {
     /// Surfaces a "Queued" toast immediately, then polls /history/{prompt_id}
     /// and surfaces a "Ready" toast once the saved output filenames appear, so
     /// the preview panel can fetch and display the real generated image.
-    pub fn submit_workflow(&mut self, graph: serde_json::Value, label: &str) {
-        self.submit_workflow_inner(graph, label, None);
+    pub fn submit_workflow(&mut self, graph: serde_json::Value, label: &str, slot: OutputSlot) {
+        self.submit_workflow_inner(graph, label, None, slot);
     }
 
     /// Submit a storyboard shot's workflow. Marks the shot Queued immediately
@@ -534,7 +589,7 @@ impl H3App {
             shot.output = None;
             self.local.save();
         }
-        self.submit_workflow_inner(graph, label, Some(shot_id.to_string()));
+        self.submit_workflow_inner(graph, label, Some(shot_id.to_string()), OutputSlot::None);
     }
 
     /// Build the shot's workflow graph and submit it to the server. Called from
@@ -676,6 +731,7 @@ impl H3App {
         graph: serde_json::Value,
         label: &str,
         shot_id: Option<String>,
+        slot: OutputSlot,
     ) {
         let tx = self.ensure_job_channel();
         let client = self.client.clone();
@@ -695,6 +751,7 @@ impl H3App {
                         outputs: Vec::new(),
                         prompt_id: None,
                         shot_id: shot_id_owned.clone(),
+                        slot,
                     });
                     return;
                 }
@@ -706,6 +763,7 @@ impl H3App {
                 outputs: Vec::new(),
                 prompt_id: prompt_id.clone(),
                 shot_id: shot_id_owned.clone(),
+                slot,
             });
             // Poll history until the saved output(s) appear (≤ ~3 min).
             if let Some(id) = prompt_id {
@@ -715,7 +773,7 @@ impl H3App {
                     if let Some(outs) = client
                         .history(&id)
                         .ok()
-                        .and_then(|h| extract_output_files(&h, &id))
+                        .and_then(|h| extract_output_files(&h, &id, Some(slot)))
                     {
                         if !outs.is_empty() {
                             let names: Vec<&str> = outs.iter().map(|(_, f)| f.as_str()).collect();
@@ -726,6 +784,7 @@ impl H3App {
                                 outputs: outs,
                                 prompt_id: Some(id.clone()),
                                 shot_id: shot_id_owned.clone(),
+                                slot,
                             });
                             return;
                         }
@@ -842,6 +901,14 @@ impl H3App {
             } else {
                 self.toast_error(result.msg.clone());
             }
+            // Remember which preview slot this prompt targets, so the WS
+            // execution_success event (which carries the real filename) can
+            // backfill last_* even if prefix classification misses.
+            if let Some(pid) = result.prompt_id.as_deref() {
+                if result.slot != OutputSlot::None {
+                    self.prompt_slots.insert(pid.to_string(), result.slot);
+                }
+            }
             // Resolve the shot this job belongs to (storyboard submissions).
             if let Some(shot_id) = result.shot_id.as_deref() {
                 let mut changed = false;
@@ -873,14 +940,20 @@ impl H3App {
                     self.local.save();
                 }
             }
-            for (slot, filename) in result.outputs {
-                match slot {
-                    OutputSlot::Cutout => self.last_cutout = Some(filename),
-                    OutputSlot::Cinematic => self.last_cinematic = Some(filename),
-                    OutputSlot::Multiview => self.last_multiview = Some(filename),
-                    OutputSlot::None => {}
+            for (slot, filename) in &result.outputs {
+                self.apply_output_slot(*slot, filename);
+            }
+            // Polling delivered the output — drop the slot reservation so a
+            // later WS event can't clobber with a different file.
+            if let Some(pid) = result.prompt_id.as_deref() {
+                if !result.outputs.is_empty() {
+                    self.prompt_slots.remove(pid);
                 }
             }
+        }
+        // Bound the slot map (defensive; entries are normally consumed).
+        if self.prompt_slots.len() > 1000 {
+            self.prompt_slots.clear();
         }
     }
 
@@ -934,6 +1007,15 @@ impl H3App {
                     self.job_completed_at.insert(prompt_id.clone(), now);
                     let fname = first_output_filename(&output).unwrap_or_default();
                     self.mark_shot_done(&prompt_id, &fname);
+                    // Backfill the workflow preview slot with the real output
+                    // filename. This path does NOT depend on filename-prefix
+                    // classification, so the preview always matches what the
+                    // queue log shows.
+                    if let Some(slot) = self.prompt_slots.remove(&prompt_id) {
+                        if !fname.is_empty() {
+                            self.apply_output_slot(slot, &fname);
+                        }
+                    }
                     if fname.is_empty() {
                         self.push_log(format!("[{}] execution_success", short_id(&prompt_id)));
                     } else {
@@ -1148,7 +1230,28 @@ impl H3App {
         style.spacing.menu_margin = Margin::same(4);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.interact_size = egui::vec2(20.0, 22.0);
-        style.spacing.scroll.bar_width = 8.0;
+        // Scroll bars: egui's default is a *floating* bar whose handle goes
+        // fully transparent when idle (dormant_handle_opacity = 0), so a page
+        // that overflows gives no visual hint that it is scrollable. Make the
+        // handle visible at rest while keeping the bar floating (it overlays
+        // the content instead of shrinking the content width — important for
+        // grid layouts like the Assets screen).
+        style.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            bar_width: 12.0,
+            floating_allocated_width: 10.0,
+            foreground_color: true,
+            // Keep the handle fully opaque at rest: the default `floating()`
+            // style sets this to 0.0, which makes the scroll bar invisible
+            // until hovered — so users can't tell an over-long page scrolls.
+            dormant_handle_opacity: 1.0,
+            active_handle_opacity: 1.0,
+            interact_handle_opacity: 1.0,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.25,
+            interact_background_opacity: 0.5,
+            ..egui::style::ScrollStyle::solid()
+        };
         style.visuals.widgets.inactive.bg_fill = color::card();
         style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, color::border());
         style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
@@ -1502,7 +1605,7 @@ impl H3App {
                     self.set_toast(tr(lang, "Auto-refresh is on"));
                 }
             }
-            Screen::RemoveBg | Screen::Cinematic | Screen::MultiView | Screen::Combined => {
+            Screen::RemoveBg | Screen::TextToImage | Screen::Cinematic | Screen::MultiView | Screen::Combined => {
                 if widgets::outline_button(ui, tr(lang, "Characters"), 170.0, 36.0) {
                     self.nav_to(Screen::Characters);
                 }

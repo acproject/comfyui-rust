@@ -147,7 +147,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
             save_as: crate::workflows::SaveAs::Merged,
         };
         let graph = crate::workflows::combined_workflow(&cinematic, &multi);
-        app.submit_workflow(graph, tr(lang, "Combined Pipeline"));
+        app.submit_workflow(graph, tr(lang, "Combined Pipeline"), crate::app::OutputSlot::None);
     }
     ui.painter().text(egui::pos2(right_col_x, graph_rect.top() + 184.0), Align2::LEFT_CENTER, tr(lang, "or open a step independently ↓"), FontId::new(9.5, FontFamily::Proportional), color::text3());
 

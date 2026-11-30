@@ -1,8 +1,13 @@
 //! Reference assets — import zone, filters, server asset grid with previews.
+//!
+//! Layout follows the `05-reference-assets.svg` design mockup: a 3-column
+//! asset library grid showing 15 cards per page (5 rows × 3 cols), with a
+//! centered pagination + quick-jump bar beneath the grid.
+
 
 use egui::{Align2, Color32, FontId, FontFamily, Rect, Sense, Stroke, StrokeKind};
 use crate::app::{H3App};
-use crate::theme::{color, typography};
+use crate::theme::{color};
 use crate::widgets;
 
 /// Small clickable pill used for filter rows. Returns true on click.
@@ -13,6 +18,21 @@ fn click_pill(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, active: 
     ui.painter().rect_stroke(rect, 10.0f32, Stroke::new(1.0, if active || hover { color::indigo() } else { color::border() }), StrokeKind::Middle);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::new(9.5, FontFamily::Proportional), if active { color::indigo() } else { color::text2() });
     resp.clicked()
+}
+
+/// Small square-ish pagination button. `active` = indigo filled (current page
+/// or primary action); `disabled` greys it out and swallows clicks.
+fn pager_button(ui: &mut egui::Ui, label: &str, w: f32, h: f32, active: bool, disabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let hov = resp.hovered() && !disabled && !active;
+    let fill = if active { color::indigo() } else if hov { color::card() } else { color::well() };
+    let stroke_c = if active || hov { color::indigo() } else { color::border() };
+    ui.painter().rect_filled(rect, 5.0f32, fill);
+    ui.painter().rect_stroke(rect, 5.0f32, Stroke::new(1.0, stroke_c), StrokeKind::Middle);
+    let tcol = if active { color::on_accent() } else if disabled { color::text3() } else { color::text2() };
+    let size = if label.chars().count() > 1 { 11.0 } else { 12.5 };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::new(size, FontFamily::Proportional), tcol);
+    resp.clicked() && !disabled
 }
 
 pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
@@ -27,16 +47,21 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
     ui.colored_label(color::text3(), tr(lang, "Drag & drop to import · assign reference roles explicitly"));
     ui.add_space(14.0);
 
-    let n_assets = app.assets.get("assets").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    // Default grid height = 4 rows of cards (150px card + 12px row gap = 648px),
+    // so at the current resolution the page fills exactly without a scrollbar.
+    // The inner ScrollArea is kept so a shorter window still scrolls instead of
+    // clipping; the shared page-level scroll (crate::screens::draw) covers the rest.
+    let rows_h: f32 = 4.0 * (150.0 + 12.0);
+    let grid_h = rows_h.min((ui.available_height() - 150.0).max(260.0));
 
     ui.horizontal(|ui| {
         // IMPORT ZONE
         ui.vertical(|ui| {
-            let (zone, resp) = ui.allocate_exact_size(egui::vec2(340.0, 240.0), egui::Sense::click());
+            let (zone, resp) = ui.allocate_exact_size(egui::vec2(340.0, 260.0), egui::Sense::click());
             ui.painter().rect_filled(zone, 12.0f32, color::panel());
             ui.painter().rect_stroke(zone, 12.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
             ui.painter().text(egui::pos2(zone.left() + 20.0, zone.top() + 24.0), Align2::LEFT_CENTER, tr(lang, "IMPORT ZONE"), FontId::new(10.5, FontFamily::Proportional), color::text2());
-            let drop = Rect::from_min_size(egui::pos2(zone.left() + 20.0, zone.top() + 44.0), egui::vec2(300.0, 130.0));
+            let drop = Rect::from_min_size(egui::pos2(zone.left() + 20.0, zone.top() + 44.0), egui::vec2(300.0, 150.0));
             ui.painter().rect_filled(drop, 10.0f32, color::bg());
             // dashed border (simulated with segments)
             let dash = 8.0;
@@ -73,7 +98,7 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
             }
 
             // filters
-            let (filters, _) = ui.allocate_exact_size(egui::vec2(340.0, 140.0), egui::Sense::hover());
+            let (filters, _) = ui.allocate_exact_size(egui::vec2(340.0, 170.0), egui::Sense::hover());
             ui.painter().rect_filled(filters, 12.0f32, color::panel());
             ui.painter().rect_stroke(filters, 12.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
             ui.painter().text(egui::pos2(filters.left() + 20.0, filters.top() + 24.0), Align2::LEFT_CENTER, tr(lang, "FILTERS"), FontId::new(10.0, FontFamily::Proportional), color::text2());
@@ -87,6 +112,7 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 let active = if i == 0 { app.ui.asset_type_filter.is_empty() } else { app.ui.asset_type_filter == *opt };
                 if click_pill(ui, r, ui.id().with(("f-type", i)), tr(lang, opt), active) {
                     app.ui.asset_type_filter = if i == 0 { String::new() } else { opt.to_string() };
+                    app.ui.asset_page = 1;
                 }
                 px += w + 6.0;
             }
@@ -100,6 +126,7 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 let active = if i == 0 { app.ui.asset_role_filter.is_empty() } else { app.ui.asset_role_filter == *opt };
                 if click_pill(ui, r, ui.id().with(("f-role", i)), tr(lang, opt), active) {
                     app.ui.asset_role_filter = if i == 0 { String::new() } else { opt.to_string() };
+                    app.ui.asset_page = 1;
                 }
                 px += w + 6.0;
             }
@@ -115,20 +142,6 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
         // Asset library
         ui.add_space(14.0);
         ui.vertical(|ui| {
-            // header
-            let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::hover());
-            ui.painter().rect_filled(header, 8.0f32, color::card());
-            ui.painter().text(egui::pos2(header.left() + 18.0, header.center().y), Align2::LEFT_CENTER, tr(lang, "ASSET LIBRARY"), FontId::new(10.5, FontFamily::Proportional), color::text());
-            ui.painter().text(egui::pos2(header.right() - 18.0, header.center().y), Align2::RIGHT_CENTER, &tf(lang, "{} assets · sorted by project", &[&n_assets]), FontId::new(10.5, FontFamily::Proportional), color::text3());
-            ui.add_space(12.0);
-
-            // asset grid — 3 cols × 2 rows. Real server assets first; if the
-            // server has none, fill the grid with mock cards so the layout is
-            // always populated (matches the design mockup). The type/role
-            // filter pills in the left column actually filter this list.
-            let grid_w = (ui.available_width() - 2.0 * 12.0) / 3.0;
-            let assets = app.assets.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
             struct Card {
                 key: String,
                 name: String,
@@ -140,90 +153,84 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 tags: Vec<String>,
             }
 
-            // Candidate cards: real server assets when present, otherwise mock
-            // placeholders. (Mocks are only used when the server has nothing,
-            // so an active filter that matches nothing shows an empty state
-            // rather than falling back to mocks.)
+            // ---- Build the candidate list from real server data ----
+            // `app.assets` is refreshed by the background poll
+            // (`GET /assets?limit=500` → `{"assets": [...]}`). There is no
+            // mock fallback: an empty list means the server has no assets (or
+            // is not connected), which the empty-state UI below reflects.
+            let assets_arr = app.assets.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let mut candidates: Vec<Card> = Vec::new();
-            if !assets.is_empty() {
-                for (i, asset) in assets.iter().enumerate() {
-                    let at = asset
-                        .get("asset_type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("image")
-                        .to_string();
-                    let tags: Vec<String> = asset
-                        .get("tags")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    candidates.push(Card {
-                        key: format!("asset-{}", i),
-                        name: asset
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("asset")
-                            .to_string(),
-                        role: at.clone(),
-                        accent: accent_of_type(&at),
-                        rel_path: asset
-                            .get("relative_path")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        audio: at == "audio",
-                        asset_type: at,
-                        tags,
-                    });
-                }
-            } else {
-                let mock: [(&str, &str); 6] = [
-                    ("bamboo_forest.png", "Environment"),
-                    ("xiao_mei_front.png", "Character"),
-                    ("rain_loop.mp4", "Motion ref"),
-                    ("sword_pose.jpg", "Pose"),
-                    ("ambience.wav", "Audio"),
-                    ("costume_ref.png", "Costume"),
-                ];
-                for (idx, (name, role)) in mock.iter().enumerate() {
-                    candidates.push(Card {
-                        key: format!("mock-{}", idx),
-                        name: (*name).to_string(),
-                        role: tr(lang, role).to_string(),
-                        accent: if idx % 2 == 0 { color::teal() } else { color::indigo() },
-                        rel_path: String::new(),
-                        audio: role.contains("Audio"),
-                        asset_type: asset_type_of_name(name).to_string(),
-                        tags: vec![(*role).to_string()],
-                    });
-                }
+            for (i, asset) in assets_arr.iter().enumerate() {
+                let at = asset
+                    .get("asset_type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("image")
+                    .to_string();
+                let tags: Vec<String> = asset
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                candidates.push(Card {
+                    key: format!("asset-{}", i),
+                    name: asset
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("asset")
+                        .to_string(),
+                    role: at.clone(),
+                    accent: accent_of_type(&at),
+                    rel_path: asset
+                        .get("relative_path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    audio: at == "audio",
+                    asset_type: at,
+                    tags,
+                });
             }
 
-            // Apply the active type / role filters, then cap to the 3×2 grid.
             let type_filter = app.ui.asset_type_filter.clone();
             let role_filter = app.ui.asset_role_filter.clone();
-            let mut cards: Vec<Card> = candidates
+            let mut filtered: Vec<Card> = candidates
                 .into_iter()
-                .filter(|c| {
-                    type_matches(&type_filter, &c.asset_type)
-                        && role_matches(&role_filter, &c.tags)
-                })
+                .filter(|c| type_matches(&type_filter, &c.asset_type) && role_matches(&role_filter, &c.tags))
                 .collect();
-            cards.truncate(6);
+            let total = filtered.len();
 
-            // Kick off texture loads for real assets (outside the row borrow).
-            for card in &cards {
+            let page_size = app.ui.asset_page_size.max(1);
+            let total_pages = ((total + page_size - 1) / page_size).max(1);
+            if app.ui.asset_page == 0 {
+                app.ui.asset_page = 1;
+            }
+            if app.ui.asset_page > total_pages {
+                app.ui.asset_page = total_pages;
+            }
+            let page = app.ui.asset_page;
+            let start = (page - 1) * page_size;
+            let page_cards: Vec<Card> = filtered.drain(start..).take(page_size).collect();
+
+            // header
+            let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
+            ui.painter().rect_filled(header, 8.0f32, color::card());
+            ui.painter().text(egui::pos2(header.left() + 18.0, header.center().y), Align2::LEFT_CENTER, tr(lang, "ASSET LIBRARY"), FontId::new(10.5, FontFamily::Proportional), color::text());
+            ui.painter().text(egui::pos2(header.right() - 18.0, header.center().y), Align2::RIGHT_CENTER, &tf(lang, "{} assets · sorted by project", &[&total.to_string()]), FontId::new(10.5, FontFamily::Proportional), color::text3());
+            ui.add_space(12.0);
+
+            // Kick off texture loads for this page's real assets.
+            for card in &page_cards {
                 if !card.rel_path.is_empty() && app.textures.peek(&card.key).is_none() {
                     app.request_asset_bytes(&card.key, &card.rel_path);
                 }
             }
 
             // Empty state when the active filters match nothing.
-            if cards.is_empty() {
+            if page_cards.is_empty() {
                 let (empty, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 120.0),
                     egui::Sense::hover(),
@@ -238,65 +245,153 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
             }
 
             let mut picked_asset: Option<String> = None;
-            for row in cards.chunks(3) {
-                ui.horizontal(|ui| {
-                    for card in row {
-                        let accent = card.accent;
-                        let (rect, response) = ui.allocate_exact_size(egui::vec2(grid_w - 12.0, 138.0), egui::Sense::click());
-                        let hov = response.hovered();
-                        let is_sel = app.ui.selected_asset.as_deref() == Some(card.key.as_str());
-                        ui.painter().rect_filled(rect, 10.0f32, if hov { color::card() } else { color::panel() });
-                        ui.painter().rect_stroke(rect, 10.0f32, Stroke::new(if is_sel { 1.6 } else { 1.0 }, if is_sel { color::indigo() } else { color::border() }), StrokeKind::Middle);
-                        ui.painter().rect_filled(Rect::from_min_size(rect.min, egui::vec2(rect.width(), 4.0)), 3.0f32, accent);
-                        let thumb = Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.top() + 14.0), egui::vec2(rect.width() - 20.0, 74.0));
-                        if let Some(tex) = app.textures.peek(&card.key) {
-                            ui.painter().rect_filled(thumb, 6.0f32, color::thumb());
-                            ui.painter().image(tex.id(), thumb, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)), color::text());
-                        } else if card.audio {
-                            ui.painter().rect_filled(thumb, 6.0f32, color::well());
-                            for k in 0..24 {
-                                let bx = thumb.left() + 14.0 + (k as f32) * (thumb.width() - 28.0) / 24.0;
-                                let bh = 8.0 + ((k * 37) % 21) as f32;
-                                ui.painter().rect_filled(Rect::from_min_size(egui::pos2(bx, thumb.center().y - bh / 2.0), egui::vec2(3.5, bh)), 2.0f32, accent.linear_multiply(0.85));
+            // Allocate a fixed-height region for the grid (capped at 768px,
+            // and at the available window height) so the grid scrolls
+            // internally and the header + pagination stay visible. An explicit
+            // allocation is required because a bare ScrollArea inside
+            // `ui.horizontal` does not expand the row beyond the left column.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), grid_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(grid_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let grid_w = (ui.available_width() - 2.0 * 12.0) / 3.0;
+                            for row in page_cards.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    for card in row {
+                                        let accent = card.accent;
+                                        let (rect, response) = ui.allocate_exact_size(egui::vec2(grid_w - 12.0, 150.0), egui::Sense::click());
+                                        let hov = response.hovered();
+                                        let is_sel = app.ui.selected_asset.as_deref() == Some(card.key.as_str());
+                                        ui.painter().rect_filled(rect, 10.0f32, if hov { color::card() } else { color::panel() });
+                                        ui.painter().rect_stroke(rect, 10.0f32, Stroke::new(if is_sel { 1.6 } else { 1.0 }, if is_sel { color::indigo() } else { color::border() }), StrokeKind::Middle);
+                                        ui.painter().rect_filled(Rect::from_min_size(rect.min, egui::vec2(rect.width(), 4.0)), 3.0f32, accent);
+                                        let thumb = Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.top() + 14.0), egui::vec2(rect.width() - 20.0, 100.0));
+                                        if let Some(tex) = app.textures.peek(&card.key) {
+                                            ui.painter().rect_filled(thumb, 6.0f32, color::thumb());
+                                            ui.painter().image(tex.id(), thumb, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)), color::text());
+                                        } else if card.audio {
+                                            ui.painter().rect_filled(thumb, 6.0f32, color::well());
+                                            for k in 0..24 {
+                                                let bx = thumb.left() + 14.0 + (k as f32) * (thumb.width() - 28.0) / 24.0;
+                                                let bh = 8.0 + ((k * 37) % 21) as f32;
+                                                ui.painter().rect_filled(Rect::from_min_size(egui::pos2(bx, thumb.center().y - bh / 2.0), egui::vec2(3.5, bh)), 2.0f32, accent.linear_multiply(0.85));
+                                            }
+                                        } else {
+                                            crate::placeholder::silhouette(ui, thumb, accent);
+                                        }
+                                        ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 30.0), Align2::LEFT_CENTER, &truncate(&card.name, 28), FontId::new(11.0, FontFamily::Proportional), color::text());
+                                        ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 12.0), Align2::LEFT_CENTER, &card.role, FontId::new(9.5, FontFamily::Proportional), color::text2());
+                                        if response.clicked() {
+                                            picked_asset = Some(card.key.clone());
+                                            if !card.rel_path.is_empty() {
+                                                let kind = crate::media::kind_from_name(&card.name);
+                                                app.open_viewer(
+                                                    crate::media::ViewerSource::Asset(card.rel_path.clone()),
+                                                    card.name.clone(),
+                                                    kind,
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(12.0);
+                                    }
+                                });
+                                ui.add_space(12.0);
                             }
-                        } else {
-                            crate::placeholder::silhouette(ui, thumb, accent);
-                        }
-                        ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 40.0), Align2::LEFT_CENTER, &truncate(&card.name, 26), FontId::new(11.0, FontFamily::Proportional), color::text());
-                        ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 22.0), Align2::LEFT_CENTER, &card.role, FontId::new(9.5, FontFamily::Proportional), color::text2());
-                        if response.clicked() {
-                            picked_asset = Some(card.key.clone());
-                            // Real assets (have a server path) open in the media
-                            // viewer; mock placeholders only get selected.
-                            if !card.rel_path.is_empty() {
-                                let kind = crate::media::kind_from_name(&card.name);
-                                app.open_viewer(
-                                    crate::media::ViewerSource::Asset(card.rel_path.clone()),
-                                    card.name.clone(),
-                                    kind,
-                                );
-                            }
-                        }
-                        ui.add_space(12.0);
-                    }
-                });
-                ui.add_space(12.0);
-            }
+                        });
+                },
+            );
             if let Some(k) = picked_asset {
                 app.ui.selected_asset = Some(k.clone());
                 app.set_toast(tf(lang, "Selected asset · {}", &[&k]));
             }
+
+            // Centered pagination + quick-jump bar (matches the design mockup).
+            draw_pagination(app, ui, total);
         });
     });
 }
 
-/// Map a mock filename to its server `asset_type` string ("image"/"video"/"audio").
-fn asset_type_of_name(name: &str) -> &'static str {
-    match crate::media::kind_from_name(name) {
-        crate::media::MediaKind::Video => "video",
-        crate::media::MediaKind::Audio => "audio",
-        _ => "image",
+/// Centered pagination control: prev / page buttons / next + a quick-jump
+/// input ("跳至 [_] 页 跳转"). Mutates `app.ui.asset_page` / `asset_jump`.
+fn draw_pagination(app: &mut H3App, ui: &mut egui::Ui, total: usize) {
+    use crate::i18n::{tr, tf};
+    let lang = app.lang();
+    let page_size = app.ui.asset_page_size.max(1);
+    let total_pages = ((total + page_size - 1) / page_size).max(1);
+    if app.ui.asset_page == 0 {
+        app.ui.asset_page = 1;
     }
+    if app.ui.asset_page > total_pages {
+        app.ui.asset_page = total_pages;
+    }
+    let page = app.ui.asset_page;
+
+    ui.add_space(3.0);
+    let avail = ui.available_width();
+    ui.vertical_centered(|ui| {
+        ui.set_width(avail);
+        ui.colored_label(
+            color::text3(),
+            tf(lang, "Showing {} items · page {} / {}", &[&total.to_string(), &page.to_string(), &total_pages.to_string()]),
+        );
+        ui.add_space(3.0);
+
+        let frame = egui::Frame::none()
+            .fill(color::card())
+            .stroke(Stroke::new(1.0, color::border()))
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 8));
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if pager_button(ui, "‹", 30.0, 26.0, false, page <= 1) && page > 1 {
+                    app.ui.asset_page = page - 1;
+                }
+                for p in 1..=total_pages {
+                    if pager_button(ui, &p.to_string(), 30.0, 26.0, p == page, false) {
+                        app.ui.asset_page = p;
+                    }
+                }
+                if pager_button(ui, "›", 30.0, 26.0, false, page >= total_pages) && page < total_pages {
+                    app.ui.asset_page = page + 1;
+                }
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default().vertical());
+                ui.add_space(8.0);
+
+                ui.label(egui::RichText::new(tr(lang, "Jump to")).color(color::text2()).size(11.0));
+                let jump_resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.ui.asset_jump)
+                        .desired_width(46.0)
+                        .text_color(color::text())
+                        .background_color(color::bg())
+                        .font(egui::TextStyle::Body),
+                );
+                let mut do_jump = false;
+                if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_jump = true;
+                }
+                ui.label(egui::RichText::new(tr(lang, "page")).color(color::text2()).size(11.0));
+                if pager_button(ui, tr(lang, "Go"), 58.0, 26.0, true, false) {
+                    do_jump = true;
+                }
+                if do_jump {
+                    if let Ok(p) = app.ui.asset_jump.trim().parse::<usize>() {
+                        if p >= 1 && p <= total_pages {
+                            app.ui.asset_page = p;
+                        }
+                    }
+                    app.ui.asset_jump.clear();
+                }
+            });
+        });
+    });
 }
 
 /// Does the asset's type satisfy the active type filter pill?

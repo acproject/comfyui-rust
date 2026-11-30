@@ -53,6 +53,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 Screen::Review => review::draw(app, &mut screen_ui),
                 Screen::Export => export::draw(app, &mut screen_ui),
                 Screen::RemoveBg => image_workflows::remove_bg::draw(app, &mut screen_ui),
+                Screen::TextToImage => image_workflows::text_to_image::draw(app, &mut screen_ui),
                 Screen::Cinematic => image_workflows::cinematic::draw(app, &mut screen_ui),
                 Screen::MultiView => image_workflows::multi_view::draw(app, &mut screen_ui),
                 Screen::Combined => image_workflows::combined::draw(app, &mut screen_ui),

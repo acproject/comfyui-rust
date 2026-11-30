@@ -171,7 +171,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
                 if widgets::primary_button(ui, tr(lang, "Generate Video"), ui.available_width() - 2.0, 40.0) {
                     let graph = build_video_graph(app, mode);
-                    app.submit_workflow(graph, &tf(lang, "Video · {}", &[&mode.label()]));
+                    app.submit_workflow(graph, &tf(lang, "Video · {}", &[&mode.label()]), crate::app::OutputSlot::None);
                 }
 
                 ui.add_space(8.0);

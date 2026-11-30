@@ -54,6 +54,45 @@ pub fn cinematic_workflow(p: &CinematicParams) -> Value {
     })
 }
 
+/// Pure text-to-image with Qwen-Image 2.1 — no LoadImage / reference input.
+/// `QwenImagePipeline` treats a missing `image` input as pure T2I (the
+/// executor resolves an absent image input to `null`, so `ref_images` is empty
+/// and the backend runs generation from the prompt only).
+pub struct T2IParams {
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub model: String,
+    pub cfg: f32,
+    pub steps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u32,
+    pub prefix: String,
+}
+
+pub const DEFAULT_T2I_PROMPT: &str = "A serene portrait of a young woman in a flowing linen dress standing in a sunlit meadow at golden hour, soft warm backlight, shallow depth of field, natural skin texture, photorealistic, shot on 85mm lens, cinematic color grading, highly detailed, 8K";
+
+pub const DEFAULT_T2I_NEGATIVE: &str = "anime, manga, cartoon, illustration, painting, sketch, watercolor, 3d render, cgi, digital art, stylized, exaggerated features, plastic skin, airbrushed, over-smoothed, low quality, blurry, deformed, extra fingers, bad anatomy, text, watermark, logo, oversaturated";
+
+pub fn text_to_image_workflow(p: &T2IParams) -> Value {
+    json!({
+        "1": {
+            "class_type": "QwenImagePipeline",
+            "inputs": {
+                "prompt": p.prompt,
+                "qwen_model": p.model,
+                "cfg": p.cfg,
+                "height": p.height,
+                "negative_prompt": p.negative_prompt,
+                "seed": p.seed,
+                "steps": p.steps,
+                "width": p.width
+            }
+        },
+        "2": { "class_type": "SaveImage", "inputs": { "filename_prefix": p.prefix, "images": ["1", 0] } }
+    })
+}
+
 /// Multi-view turnaround — 将人物切换为4视图.json
 pub struct MultiViewParams {
     pub image: String,

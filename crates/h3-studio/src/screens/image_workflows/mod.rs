@@ -6,6 +6,7 @@ use crate::theme::{color, metrics, typography};
 use crate::widgets;
 
 pub mod remove_bg;
+pub mod text_to_image;
 pub mod cinematic;
 pub mod multi_view;
 pub mod combined;
@@ -17,6 +18,25 @@ pub fn panel_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, color::border()))
         .inner_margin(16.0)
         .corner_radius(12.0)
+}
+
+/// Widths for the 2-column workflow layout (PIPELINE + OUTPUT). The panels cap
+/// at comfortable max widths (PIPELINE 900, OUTPUT 660, 14px gap). On wider
+/// windows both hold their max and the surplus stays empty on the right; on
+/// narrower windows they shrink together while preserving the 900:660 ratio so
+/// neither column is squeezed unevenly.
+pub fn two_col_widths(total_w: f32) -> (f32, f32) {
+    let gap = 14.0;
+    let max_pipe = 900.0;
+    let max_out = 660.0;
+    let avail = (total_w - gap).max(0.0);
+    let full = max_pipe + max_out;
+    if avail >= full {
+        (max_pipe, max_out)
+    } else {
+        let s = avail / full;
+        (max_pipe * s, max_out * s)
+    }
 }
 
 /// Field label with a thin accent bar on the left.
@@ -84,7 +104,9 @@ pub fn spec_table(ui: &mut egui::Ui, rows: &[(&str, String)]) {
 
 /// Checkerboard base with optional transparent-image overlay.
 pub fn output_preview(ui: &mut egui::Ui, app: &mut H3App, filename_key: &str, filename_for_preview: Option<&str>, overlay_scene: bool) {
-    let rect = ui.allocate_exact_size(egui::vec2(ui.available_width(), 380.0), egui::Sense::hover()).0;
+    // Match the INPUT preview well height (300px) so the whole output panel
+    // fits on one screen alongside the input panel instead of overflowing.
+    let rect = ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::hover()).0;
     crate::placeholder::checkerboard(ui, rect, 20.0, Color32::from_rgb(0x1A, 0x1E, 0x24), Color32::from_rgb(0x27, 0x2C, 0x35));
     ui.painter().rect_stroke(rect, 10.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
 
@@ -116,23 +138,19 @@ pub fn bottom_action(ui: &mut egui::Ui, label: &str, accent: Color32) -> bool {
     resp.clicked()
 }
 
-/// INPUT panel — shared frame with optional preview.
-pub fn input_panel(
+/// Draw the input image well — checkerboard (transparent) or solid fill, with
+/// the loaded texture or a silhouette placeholder. Shared by the standalone
+/// INPUT column (`input_panel`) and the embedded preview (`input_embed`).
+fn input_well(
     ui: &mut egui::Ui,
     app: &mut H3App,
     image_key: &str,
     input_image: Option<&str>,
-    name: &str,
-    id_line: &str,
-    note: &str,
-    label: &str,
+    height: f32,
     accent: Color32,
     transparent: bool,
-) {
-    field_label(ui, label, accent);
-    ui.add_space(12.0);
-
-    let well = ui.allocate_exact_size(egui::vec2(ui.available_width(), 300.0), egui::Sense::hover()).0;
+) -> Rect {
+    let well = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover()).0;
     if transparent {
         crate::placeholder::checkerboard(ui, well, 16.0, Color32::from_rgb(0x1A, 0x1E, 0x24), Color32::from_rgb(0x27, 0x2C, 0x35));
     } else {
@@ -152,6 +170,25 @@ pub fn input_panel(
     } else {
         crate::placeholder::silhouette(ui, well, accent);
     }
+    well
+}
+
+/// INPUT panel — shared frame with optional preview (standalone left column).
+pub fn input_panel(
+    ui: &mut egui::Ui,
+    app: &mut H3App,
+    image_key: &str,
+    input_image: Option<&str>,
+    name: &str,
+    id_line: &str,
+    note: &str,
+    label: &str,
+    accent: Color32,
+    transparent: bool,
+) {
+    field_label(ui, label, accent);
+    ui.add_space(12.0);
+    input_well(ui, app, image_key, input_image, 300.0, accent, transparent);
 
     let caption = input_image.unwrap_or("front.png");
     ui.add_space(10.0);
@@ -165,6 +202,35 @@ pub fn input_panel(
     ui.painter().rect_filled(line_rect, 0.0f32, color::border());
     ui.add_space(10.0);
     ui.colored_label(color::text2(), egui::RichText::new(note).size(10.5));
+}
+
+/// Compact INPUT preview embedded inside the PIPELINE column's bottom-right
+/// slot (the 2-column layout). No outer frame — it lives inside the pipeline
+/// panel. Reuses the same image-loading logic as `input_panel`.
+pub fn input_embed(
+    ui: &mut egui::Ui,
+    app: &mut H3App,
+    image_key: &str,
+    input_image: Option<&str>,
+    name: &str,
+    id_line: &str,
+    note: &str,
+    accent: Color32,
+    transparent: bool,
+) {
+    field_label(ui, "INPUT", accent);
+    ui.add_space(8.0);
+    input_well(ui, app, image_key, input_image, 200.0, accent, transparent);
+
+    let caption = input_image.unwrap_or("front.png");
+    ui.add_space(8.0);
+    ui.colored_label(color::text3(), egui::RichText::new(caption).monospace().size(9.5));
+    ui.add_space(4.0);
+    ui.colored_label(color::text(), egui::RichText::new(name).size(14.0).strong());
+    ui.add_space(2.0);
+    ui.colored_label(color::text2(), egui::RichText::new(id_line).monospace().size(10.0));
+    ui.add_space(6.0);
+    ui.colored_label(color::text2(), egui::RichText::new(note).size(10.0));
 }
 
 /// Key/value row — label left, mono value right.
@@ -257,13 +323,19 @@ pub fn character_defaults(app: &H3App, want_output: bool, fallback: &str) -> (St
         .as_ref()
         .map(|c| format!("{} · v3", c.id))
         .unwrap_or_else(|| "char_001 · v3".to_string());
-    let image = ch
-        .as_ref()
-        .and_then(|c| {
-            c.assets
-                .iter()
-                .find(|a| if want_output { a.origin == "output" } else { a.origin == "input" })
-                .map(|a| a.filename.clone())
+    // An explicit user pick (via input_picker) wins for input workflows, so
+    // choosing a new source updates both the preview and the generated graph.
+    // For output workflows (Multi-View) the character's cutout asset stays
+    // authoritative; an explicit pick is only used as a fallback below.
+    let explicit = if !want_output { app.selected_input_image.clone() } else { None };
+    let image = explicit
+        .or_else(|| {
+            ch.as_ref().and_then(|c| {
+                c.assets
+                    .iter()
+                    .find(|a| if want_output { a.origin == "output" } else { a.origin == "input" })
+                    .map(|a| a.filename.clone())
+            })
         })
         .or_else(|| app.selected_input_image.clone())
         .or_else(|| app.input_images.first().cloned())

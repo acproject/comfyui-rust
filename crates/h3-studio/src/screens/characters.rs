@@ -299,7 +299,8 @@ fn draw_action_row(
     }
 
     // Workflow buttons (right-aligned): 去背景 / 4 视图 / 电影感
-    let specs: [(&str, Screen, Color32); 3] = [
+    let specs: [(&str, Screen, Color32); 4] = [
+        ("Text to Image", Screen::TextToImage, color::purple()),
         ("Remove Background", Screen::RemoveBg, color::teal()),
         ("Multi-View", Screen::MultiView, color::amber()),
         ("Cinematic", Screen::Cinematic, color::indigo()),
@@ -307,7 +308,7 @@ fn draw_action_row(
     let bw = 132.0;
     let gap = 10.0;
     let total = specs.len() as f32 * bw + (specs.len() as f32 - 1.0) * gap;
-    let mut x = row.right() - total;
+    let mut x = row.right() - total - 30.0;
     for (label, screen, accent) in specs {
         let r = Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(bw, row_h));
         if draw_pill_button(ui, r, tr(lang, label), accent, true) {

@@ -83,6 +83,7 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Export" => "导出",
             "GPU Monitor" => "GPU 监控",
             "Remove Background" => "去背景",
+            "Text to Image" => "文生图",
             "Cinematic from Reference" => "参考图电影画质",
             "Multi-View Turnaround" => "4 视图换正",
             "Combined Pipeline" => "组合流程",
@@ -386,6 +387,11 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Remove BG" => "去背景",
             "Cinematic" => "电影画质",
             "Multi-View" => "4 视图",
+            "Text-to-Image · pure text generation with Qwen-Image 2.1 — no reference image" => "文生图 · 用 Qwen-Image 2.1 纯文本生成 · 无需参考图",
+            "Enter text-to-image prompt…" => "输入文生图提示词…",
+            "Advanced ▸ negative prompt (hidden)" => "高级 ▸ 负向提示词（已隐藏）",
+            "idle · est. 12s" => "空闲 · 预计 12 秒",
+            "text-to-image" => "文生图",
 
             // ── Format templates (substituted by tf()) ──
             "✓ Queued ({}) · {}" => "✓ 已入队（{}） · {}",
@@ -469,6 +475,10 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Click image or asset to preview" => "点击图片或素材进行预览",
             "{} × {} · {} KB" => "{} × {} · {} KB",
             "No assets match the current filters" => "没有素材匹配当前筛选条件",
+            "Showing {} items · page {} / {}" => "共 {} 条 · 第 {} / {} 页",
+            "Jump to" => "跳至",
+            "page" => "页",
+            "Go" => "跳转",
             // ── Characters / project → character → asset ──
             "CHARACTERS" => "角色",
             "Characters" => "角色",
@@ -483,6 +493,10 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Saved {} → {}" => "已保存 {} → {}",
             "Saved 4-view → {}" => "已保存 4 视图 → {}",
             "Select a character first" => "请先选择角色",
+            // ── Workflow output panel ──
+            "awaiting output…" => "等待生成…",
+            "Generate first" => "请先生成",
+            "↓  Save merged to assets" => "↓  保存合并图到素材",
             // ── Shot run / stop controls ──
             "Shot Run" => "镜头运行",
             "Run" => "运行",

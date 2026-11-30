@@ -110,6 +110,9 @@ pub fn teal_button(ui: &mut egui::Ui, text: &str, w: f32, h: f32) -> bool {
 pub fn amber_button(ui: &mut egui::Ui, text: &str, w: f32, h: f32) -> bool {
     button(ui, text, w, h, color::amber(), color::on_amber(), false)
 }
+pub fn purple_button(ui: &mut egui::Ui, text: &str, w: f32, h: f32) -> bool {
+    button(ui, text, w, h, color::purple(), color::on_accent(), false)
+}
 pub fn outline_button(ui: &mut egui::Ui, text: &str, w: f32, h: f32) -> bool {
     button(ui, text, w, h, Color32::TRANSPARENT, color::text(), true)
 }

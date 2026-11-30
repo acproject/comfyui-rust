@@ -48,6 +48,12 @@ pub struct UiState {
     pub asset_type_filter: String,
     pub asset_role_filter: String,
     pub selected_asset: Option<String>,
+    /// 1-based current page for the asset library grid.
+    pub asset_page: usize,
+    /// Cards shown per page in the asset library grid.
+    pub asset_page_size: usize,
+    /// Buffer for the pagination quick-jump input.
+    pub asset_jump: String,
 
     // Project — selected scene row index
     pub selected_scene: usize,
