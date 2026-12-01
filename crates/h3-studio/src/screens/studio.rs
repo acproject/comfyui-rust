@@ -157,11 +157,10 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add(
                     egui::TextEdit::multiline(&mut app.studio_prompt)
                         .desired_rows(3)
-                        .frame(false)
                         .margin(egui::Margin::same(0))
                         .font(egui::TextStyle::Body)
                         .text_color(color::text())
-                        .background_color(Color32::TRANSPARENT)
+                        .background_color(color::well())
                         .hint_text(tr(lang, "Enter prompt…")),
                 );
                 ui.add_space(4.0);

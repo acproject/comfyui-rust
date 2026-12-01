@@ -46,11 +46,10 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 let _ = ui.add(
                     egui::TextEdit::multiline(&mut app.t2i_prompt)
                         .desired_rows(5)
-                        .frame(false)
                         .margin(egui::Margin::same(6))
                         .font(egui::TextStyle::Body)
                         .text_color(color::text())
-                        .background_color(Color32::TRANSPARENT)
+                        .background_color(color::well())
                         .hint_text(tr(lang, "Enter text-to-image prompt…")),
                 );
 

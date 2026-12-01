@@ -370,7 +370,7 @@ fn draw_pagination(app: &mut H3App, ui: &mut egui::Ui, total: usize) {
                     egui::TextEdit::singleline(&mut app.ui.asset_jump)
                         .desired_width(46.0)
                         .text_color(color::text())
-                        .background_color(color::bg())
+                        .background_color(color::well())
                         .font(egui::TextStyle::Body),
                 );
                 let mut do_jump = false;

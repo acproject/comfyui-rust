@@ -288,8 +288,16 @@ pub(crate) fn draw(app: &mut H3App, ctx: &egui::Context) {
         MediaKind::Image => 22.0 + 4.0,
         MediaKind::Unknown => 0.0,
     };
-    let max_media_w = (screen.width() - margin * 2.0 - frame_pad).max(360.0);
+    // Hard caps on the whole viewer window (title + media + controls), so a
+    // huge screen never produces an oversized preview dialog. The media budget
+    // is derived from the same caps so the aspect fit stays correct.
+    let max_win_w = 1100.0;
+    let max_win_h = 880.0;
+    let max_media_w = (screen.width() - margin * 2.0 - frame_pad)
+        .min(max_win_w - frame_pad)
+        .max(360.0);
     let max_media_h = (screen.height() - v_margin * 2.0 - title_h - frame_pad - controls_reserve - 16.0)
+        .min(max_win_h - title_h - 6.0 - controls_reserve - frame_pad)
         .max(240.0);
     // Largest media rectangle that keeps the aspect ratio within the budget.
     let (media_w, media_h) = if max_media_w / max_media_h >= aspect {
@@ -302,9 +310,16 @@ pub(crate) fn draw(app: &mut H3App, ctx: &egui::Context) {
 
     let win_w = media_w + frame_pad;
     let win_h = title_h + 6.0 + media_h + controls_reserve + frame_pad;
-    // Hard clamp so the whole window (incl. title bar) never leaves the screen.
-    let win_w = win_w.min(screen.width() - margin * 2.0).max(420.0);
-    let win_h = win_h.min(screen.height() - v_margin * 2.0).max(360.0);
+    // Hard clamp so the whole window (incl. title bar) never leaves the screen,
+    // and never exceeds the 1100×880 dialog cap.
+    let win_w = win_w
+        .min(screen.width() - margin * 2.0)
+        .min(max_win_w)
+        .max(420.0);
+    let win_h = win_h
+        .min(screen.height() - v_margin * 2.0)
+        .min(max_win_h)
+        .max(360.0);
 
     // Center on open; remember where the user dragged it.
     let default_pos = egui::pos2(screen.center().x - win_w / 2.0, screen.center().y - win_h / 2.0);
@@ -323,7 +338,11 @@ pub(crate) fn draw(app: &mut H3App, ctx: &egui::Context) {
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .default_size(egui::vec2(win_w, win_h))
+        // `fixed_size` pins min=max=default to the clamped size every frame.
+        // Without it egui's Resize state is persistent and monotonic
+        // (`desired_size = max(desired_size, last_content_size)`), so the
+        // window grows ~1px/frame and blows past the 880px cap. See resize.rs.
+        .fixed_size(egui::vec2(win_w, win_h))
         .current_pos(win_pos)
         .frame(
             egui::Frame::NONE

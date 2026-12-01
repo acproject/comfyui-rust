@@ -507,6 +507,7 @@ fn gen_prompt(
             pr,
             egui::TextEdit::multiline(&mut shot_mut.prompt)
                 .desired_rows(4)
+                .background_color(color::well())
                 .font(FontId::new(11.0, FontFamily::Proportional))
                 .hint_text(crate::i18n::tr(lang, "Describe the shot…")),
         );

@@ -1230,6 +1230,10 @@ impl H3App {
         style.spacing.menu_margin = Margin::same(4);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.interact_size = egui::vec2(20.0, 22.0);
+        // Default desired width for TextEdits without an explicit .desired_width().
+        // Rendered width is min(this, available_width), so this acts as a max cap:
+        // on wide layouts inputs stay ≤ 870px instead of stretching to fill the row.
+        style.spacing.text_edit_width = 870.0;
         // Scroll bars: egui's default is a *floating* bar whose handle goes
         // fully transparent when idle (dormant_handle_opacity = 0), so a page
         // that overflows gives no visual hint that it is scrollable. Make the
@@ -1253,12 +1257,18 @@ impl H3App {
             ..egui::style::ScrollStyle::solid()
         };
         style.visuals.widgets.inactive.bg_fill = color::card();
+        // TextEdit draws its border from `bg_stroke` (not `fg_stroke`); without
+        // this the frame stays at egui's faint default and input fields look
+        // borderless. Themed to match: border at rest, indigo on hover/focus.
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, color::border());
         style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, color::border());
         style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
         style.visuals.widgets.hovered.bg_fill = color::card();
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, color::indigo());
         style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, color::indigo());
         style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
         style.visuals.widgets.active.bg_fill = color::indigo_dim();
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.6, color::indigo());
         style.visuals.widgets.active.fg_stroke = Stroke::new(1.6, color::indigo());
         style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
         style.visuals.widgets.noninteractive.bg_fill = color::panel();
