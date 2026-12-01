@@ -43,6 +43,9 @@ pub struct UiState {
 
     // Queue
     pub queue_filter: QueueFilter,
+    /// Short job id whose logs are shown in the TASK LOG panel. `None` shows
+    /// the live feed (all jobs). Set when a row's "Logs" action is clicked.
+    pub log_filter: Option<String>,
 
     // Assets
     pub asset_type_filter: String,

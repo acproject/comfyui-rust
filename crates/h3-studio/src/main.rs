@@ -6,6 +6,7 @@ mod client;
 mod fonts;
 mod gpu;
 mod i18n;
+mod log_store;
 mod media;
 mod placeholder;
 mod screens;

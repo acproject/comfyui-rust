@@ -11,9 +11,6 @@ use crate::theme::color;
 use crate::widgets;
 use crate::workflows::{fl2va_workflow, ref2va_workflow, Fl2VaParams, Ref2VaParams};
 
-/// Mirrors the Generation Studio's default Ref2VA VAE path.
-const VAE_DIR: &str = "/home/acproject/usb/comfyui/models/MiniMax-H3/Ref2VA/video_vae";
-
 /// Build the video workflow graph for a shot from its editable prompt + ref image.
 pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_json::Value {
     let first_frame = shot
@@ -34,33 +31,33 @@ pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_
     let fps = 24;
     let num_frames = (shot.duration * fps).max(24);
     let prefix = format!("h3_{}_{:02}", shot.mode.to_lowercase(), shot.number);
+    // INT8 model dir + 3-GPU split to fit 3× V100 32 GB; 1344×768, 20 steps.
+    let (width, height, steps) = (1344, 768, 20);
     match shot.mode.as_str() {
         "Ref2VA" => ref2va_workflow(&Ref2VaParams {
-            image: first_frame.clone(),
-            view_descriptions: ["Front".into(), "Back".into(), "Left".into(), "Right".into()],
-            vae_dir: VAE_DIR.into(),
+            reference_image: first_frame.clone(),
             prompt,
-            embed_frames: true,
+            split_gpu: true,
             fps,
-            height: 480,
-            width: 832,
+            height,
+            width,
             num_frames,
             seed: 42,
-            split_gpu: true,
-            steps: 30,
-            strength: 1.0,
+            steps,
+            embed_frames: true,
             prefix,
         }),
         _ => fl2va_workflow(&Fl2VaParams {
             first_frame: first_frame.clone(),
             last_frame,
             prompt,
+            split_gpu: true,
             fps,
-            height: 480,
-            width: 832,
+            height,
+            width,
             num_frames,
             seed: 42,
-            steps: 30,
+            steps,
             embed_frames: true,
             prefix,
         }),

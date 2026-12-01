@@ -360,8 +360,9 @@ pub struct H3App {
     pub job_started_at: std::collections::HashMap<String, std::time::Instant>,
     /// prompt_id → the instant execution finished (success or error).
     pub job_completed_at: std::collections::HashMap<String, std::time::Instant>,
-    /// Ring buffer of recent log lines for the task-log panel (newest last).
-    pub ws_log: std::collections::VecDeque<(std::time::Instant, String)>,
+    /// Persisted task-log feed (newest last). Replaces the old in-memory
+    /// 300-line ring buffer; survives restarts and supports per-line delete.
+    pub log_store: crate::log_store::LogStore,
 
     /// Input image key → source description for the last generated/uploaded image.
     pub selected_input_image: Option<String>,
@@ -384,8 +385,19 @@ pub struct H3App {
     pub multiview_save_as: crate::workflows::SaveAs,
     pub studio_mode: crate::screens::studio::StudioMode,
     pub studio_prompt: String,
+    pub studio_params: crate::screens::studio::StudioParams,
     pub cine_prompt: String,
     pub t2i_prompt: String,
+    /// New-character modal (Characters screen) — open flag + input buffers.
+    pub show_new_character: bool,
+    pub new_character_name: String,
+    pub new_character_role: String,
+    /// Target project for a new character (chosen in the modal; defaults to the
+    /// selected project). Characters are project-scoped (1 : n).
+    pub new_character_project: Option<String>,
+    /// Character id whose delete is pending two-step confirmation (Characters
+    /// screen list).
+    pub confirm_delete_character: Option<String>,
     /// Shot id opened in the run screen that hasn't been submitted yet.
     pub run_pending_shot_id: Option<String>,
     /// Screen to return to when the run screen's Back button is pressed.
@@ -476,7 +488,7 @@ impl H3App {
             ws_node: std::collections::HashMap::new(),
             job_started_at: std::collections::HashMap::new(),
             job_completed_at: std::collections::HashMap::new(),
-            ws_log: std::collections::VecDeque::new(),
+            log_store: crate::log_store::LogStore::load(),
             selected_input_image: None,
             last_cutout: None,
             last_cinematic: None,
@@ -491,8 +503,14 @@ impl H3App {
             multiview_save_as: crate::workflows::SaveAs::Merged,
             studio_mode: crate::screens::studio::StudioMode::default(),
             studio_prompt: String::new(),
+            studio_params: crate::screens::studio::StudioParams::default(),
             cine_prompt: String::new(),
             t2i_prompt: String::new(),
+            show_new_character: false,
+            new_character_name: String::new(),
+            new_character_role: String::new(),
+            new_character_project: None,
+            confirm_delete_character: None,
             run_pending_shot_id: None,
             run_return_screen: Screen::Storyboard,
             workflow_return: Screen::Characters,
@@ -647,7 +665,7 @@ impl H3App {
         }
         self.ws_progress.remove(&pid);
         self.ws_node.remove(&pid);
-        self.push_log(format!("[{}] stopped by user", short_id(&pid)));
+        self.push_log(Some(pid.as_str()), format!("[{}] stopped by user", short_id(&pid)));
         self.toast_warning(crate::i18n::tr(lang, "Job stopped"));
     }
 
@@ -692,7 +710,7 @@ impl H3App {
             }
             self.ws_progress.remove(pid);
             self.ws_node.remove(pid);
-            self.push_log(format!("[{}] stopped by user", short_id(pid)));
+            self.push_log(Some(pid.as_str()), format!("[{}] stopped by user", short_id(pid)));
         }
         self.local.save();
         self.toast_warning(crate::i18n::tr(lang, "All jobs stopped"));
@@ -721,7 +739,7 @@ impl H3App {
         self.local.save();
         self.ws_progress.remove(pid);
         self.ws_node.remove(pid);
-        self.push_log(format!("[{}] stopped by user", short_id(pid)));
+        self.push_log(Some(pid), format!("[{}] stopped by user", short_id(pid)));
         let lang = self.lang();
         self.toast_warning(crate::i18n::tr(lang, "Job stopped"));
     }
@@ -973,11 +991,11 @@ impl H3App {
             match ev {
                 crate::ws::WsEvent::Connected => {
                     self.ws_connected = true;
-                    self.push_log("ws · connected to server".into());
+                    self.push_log(None, "ws · connected to server".into());
                 }
                 crate::ws::WsEvent::Disconnected => {
                     self.ws_connected = false;
-                    self.push_log("ws · disconnected, reconnecting…".into());
+                    self.push_log(None, "ws · disconnected, reconnecting…".into());
                 }
                 crate::ws::WsEvent::Status(q) => {
                     if q.get("queue_running").is_some() {
@@ -995,12 +1013,12 @@ impl H3App {
                     self.job_started_at.insert(prompt_id.clone(), now);
                     self.ws_progress.remove(&prompt_id);
                     self.mark_shot_running(&prompt_id);
-                    self.push_log(format!("[{}] execution_start", short_id(&prompt_id)));
+                    self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_start", short_id(&prompt_id)));
                 }
                 crate::ws::WsEvent::Executing { prompt_id, node } => {
                     if let Some(n) = node.as_deref() {
                         self.ws_node.insert(prompt_id.clone(), n.to_string());
-                        self.push_log(format!("[{}] executing node {}", short_id(&prompt_id), n));
+                        self.push_log(Some(prompt_id.as_str()), format!("[{}] executing node {}", short_id(&prompt_id), n));
                     }
                 }
                 crate::ws::WsEvent::ExecSuccess { prompt_id, output } => {
@@ -1017,25 +1035,32 @@ impl H3App {
                         }
                     }
                     if fname.is_empty() {
-                        self.push_log(format!("[{}] execution_success", short_id(&prompt_id)));
+                        self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_success", short_id(&prompt_id)));
                     } else {
-                        self.push_log(format!("[{}] execution_success · {}", short_id(&prompt_id), fname));
+                        self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_success · {}", short_id(&prompt_id), fname));
                     }
                 }
                 crate::ws::WsEvent::ExecError { prompt_id, error } => {
                     self.job_completed_at.insert(prompt_id.clone(), now);
                     self.mark_shot_failed(&prompt_id);
-                    self.push_log(format!("[{}] execution_error · {}", short_id(&prompt_id), error));
+                    self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_error · {}", short_id(&prompt_id), error));
                 }
             }
         }
-        while self.ws_log.len() > 300 {
-            self.ws_log.pop_front();
-        }
     }
 
-    fn push_log(&mut self, line: String) {
-        self.ws_log.push_back((std::time::Instant::now(), line));
+    /// Append a log line, optionally tagged to a job (prompt_id). Persisted via
+    /// [`crate::log_store::LogStore`]; flushed to disk on the 1.5s poll cadence.
+    fn push_log(&mut self, prompt_id: Option<&str>, line: String) {
+        self.log_store.append(prompt_id, line);
+    }
+
+    /// Delete a single persisted log entry by id (user clicked the row's ×).
+    /// Saves immediately so the deletion survives a restart.
+    pub fn delete_log(&mut self, id: &str) {
+        if self.log_store.remove(id) {
+            self.log_store.save();
+        }
     }
 
     fn mark_shot_running(&mut self, prompt_id: &str) {
@@ -1183,6 +1208,11 @@ impl H3App {
         // Keep shot statuses in sync with the live /queue + /history snapshots
         // (complements the faster WebSocket lifecycle events).
         self.sync_shot_statuses();
+        // Flush persisted task logs on the poll cadence (debounced write — the
+        // store marks itself dirty on every append/delete).
+        if self.log_store.take_dirty() {
+            self.log_store.save();
+        }
         let every = std::time::Duration::from_millis(1500);
         if !self.initialized || self.last_poll.elapsed() >= every {
             self.initialized = true;
@@ -1586,7 +1616,16 @@ impl H3App {
             }
             Screen::Characters => {
                 if widgets::outline_button(ui, tr(lang, "New Character"), 200.0, 36.0) {
-                    self.set_toast(tr(lang, "New character — coming soon"));
+                    self.show_new_character = true;
+                    self.new_character_name.clear();
+                    self.new_character_role.clear();
+                    // Default target project = current selection (fallback: first project).
+                    self.new_character_project = self
+                        .local
+                        .selected_project_id
+                        .clone()
+                        .or_else(|| self.local.projects.first().map(|p| p.id.clone()));
+                    self.confirm_delete_character = None;
                 }
             }
             Screen::Assets => {
@@ -1622,14 +1661,19 @@ impl H3App {
             }
             Screen::Projects => {}
             Screen::Studio => {
-                let label = if self.studio_mode == crate::screens::studio::StudioMode::Fl2VA { "switch to Ref2VA" } else { "switch to FL2VA" };
-                let label = tr(lang, label);
-                if widgets::outline_button(ui, label, 200.0, 36.0) {
-                    use crate::screens::studio::StudioMode;
-                    self.studio_mode = match self.studio_mode {
-                        StudioMode::Fl2VA => StudioMode::Ref2VA,
-                        StudioMode::Ref2VA => StudioMode::Fl2VA,
-                    };
+                use crate::screens::studio::StudioMode;
+                let next = match self.studio_mode {
+                    StudioMode::T2VA => StudioMode::Fl2VA,
+                    StudioMode::Fl2VA => StudioMode::Ref2VA,
+                    StudioMode::Ref2VA => StudioMode::T2VA,
+                };
+                let label = match next {
+                    StudioMode::T2VA => "switch to T2V",
+                    StudioMode::Fl2VA => "switch to FL2VA",
+                    StudioMode::Ref2VA => "switch to Ref2VA",
+                };
+                if widgets::outline_button(ui, tr(lang, label), 200.0, 36.0) {
+                    self.studio_mode = next;
                 }
             }
         }
@@ -1776,5 +1820,154 @@ impl eframe::App for H3App {
         // Modal reference-material viewer (image / audio / video) — drawn as a
         // topmost overlay after everything else, like the toast.
         crate::viewer::draw(self, ctx);
+
+        // New-character dialog (Characters screen top-right button).
+        self.draw_new_character_modal(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Flush any pending log writes so nothing is lost on clean shutdown.
+        self.log_store.save();
+        self.local.save();
+    }
+}
+
+impl H3App {
+    /// Centered modal: enter a name (+ optional role) and create a character
+    /// under the selected project. Characters are project-scoped (1 : n).
+    fn draw_new_character_modal(&mut self, ctx: &egui::Context) {
+        use crate::i18n::{tf, tr};
+        if !self.show_new_character {
+            return;
+        }
+        let lang = self.lang();
+
+        // Close on Escape.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_new_character = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let win_w = 420.0;
+        let win_h = 286.0;
+        let win_pos = egui::pos2(
+            ((screen.width() - win_w) / 2.0).max(0.0),
+            ((screen.height() - win_h) / 2.0).max(0.0),
+        );
+
+        let mut close = false;
+        let mut submit = false;
+        let projects: Vec<(String, String)> = self
+            .local
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        egui::Window::new("__new_character__")
+            .id(egui::Id::new("new-character-modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_pos(win_pos)
+            .fixed_size(egui::vec2(win_w, win_h))
+            .frame(
+                egui::Frame::NONE
+                    .fill(color::card())
+                    .stroke(Stroke::new(1.0, color::border()))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.colored_label(
+                        color::text(),
+                        egui::RichText::new(tr(lang, "New Character")).size(15.0).strong(),
+                    );
+                    ui.add_space(12.0);
+
+                    // Project picker — characters are project-scoped (1 : n).
+                    ui.colored_label(color::text2(), tr(lang, "Project"));
+                    let cur_name = projects
+                        .iter()
+                        .find(|(id, _)| self.new_character_project.as_deref() == Some(id.as_str()))
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| tr(lang, "Select a project").to_string());
+                    egui::ComboBox::from_id_source("new-char-project")
+                        .selected_text(cur_name)
+                        .width(win_w - 36.0)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in &projects {
+                                if ui
+                                    .selectable_label(
+                                        self.new_character_project.as_deref() == Some(id.as_str()),
+                                        name,
+                                    )
+                                    .clicked()
+                                {
+                                    self.new_character_project = Some(id.clone());
+                                }
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.colored_label(color::text2(), tr(lang, "Name"));
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_character_name)
+                            .desired_width(win_w - 36.0)
+                            .hint_text(tr(lang, "e.g. Xiao Mei")),
+                    );
+                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    if self.new_character_name.is_empty() && ctx.memory(|m| m.focused().is_none()) {
+                        name_resp.request_focus();
+                    }
+
+                    ui.add_space(10.0);
+                    ui.colored_label(color::text2(), tr(lang, "Role"));
+                    let role_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_character_role)
+                            .desired_width(win_w - 36.0)
+                            .hint_text(tr(lang, "e.g. Swordswoman")),
+                    );
+                    if role_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+
+                    ui.add_space(18.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::primary_button(ui, tr(lang, "Create"), 100.0, 30.0) {
+                            submit = true;
+                        }
+                        ui.add_space(10.0);
+                        if widgets::outline_button(ui, tr(lang, "Cancel"), 90.0, 30.0) {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if close {
+            self.show_new_character = false;
+        }
+        if submit {
+            let name = self.new_character_name.trim().to_string();
+            if name.is_empty() {
+                self.toast_warning(tr(lang, "Enter a character name").to_string());
+            } else if let Some(pid) = self.new_character_project.clone() {
+                let role = self.new_character_role.clone();
+                match self.local.add_character(&pid, &name, &role) {
+                    Some(_) => {
+                        self.toast_success(tf(lang, "Created character · {}", &[&name]));
+                        self.show_new_character = false;
+                    }
+                    None => {
+                        self.toast_warning(tr(lang, "Select a project").to_string());
+                    }
+                }
+            } else {
+                self.toast_warning(tr(lang, "Select a project").to_string());
+            }
+        }
     }
 }

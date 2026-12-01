@@ -320,7 +320,60 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
             if active {
                 app.stop_prompt(&row.prompt_id, row.status == RowStatus::Running);
             } else {
+                app.ui.log_filter = Some(row.id.clone());
                 app.set_toast(tf(lang, "Showing logs for {} · {}", &[&row.id, &row.label]));
+            }
+        }
+
+        // Finished rows (Done / Failed) also get a "Remove" action that
+        // dismisses the job from the list. Persisted in state.json so the row
+        // stays gone across restarts and re-polls of /history. Active rows
+        // (Running / Queued) keep only Stop — no accidental removal of live work.
+        if !active {
+            let rm_rect = Rect::from_min_size(
+                egui::pos2(row_rect.left() + 1412.0, row_rect.center().y - 14.0),
+                egui::vec2(56.0, 28.0),
+            );
+            let rm_resp = ui.interact(
+                rm_rect,
+                ui.id().with(("queue-rm", idx)),
+                egui::Sense::click(),
+            );
+            let rm_hov = rm_resp.hovered();
+            ui.painter().rect_filled(
+                rm_rect,
+                6.0f32,
+                if rm_hov {
+                    Color32::from_rgb(0xC0, 0x39, 0x2B)
+                } else {
+                    Color32::TRANSPARENT
+                },
+            );
+            ui.painter().rect_stroke(
+                rm_rect,
+                6.0f32,
+                Stroke::new(
+                    1.0,
+                    if rm_hov { color::text2() } else { color::border() },
+                ),
+                StrokeKind::Middle,
+            );
+            ui.painter().text(
+                rm_rect.center(),
+                Align2::CENTER_CENTER,
+                tr(lang, "Remove"),
+                FontId::new(10.0, FontFamily::Proportional),
+                if rm_hov { Color32::WHITE } else { color::text2() },
+            );
+            if rm_resp.clicked() {
+                let pid = row.prompt_id.clone();
+                let label = row.label.clone();
+                let row_id = row.id.clone();
+                app.local.dismiss_job(&pid);
+                if app.ui.log_filter.as_deref() == Some(row_id.as_str()) {
+                    app.ui.log_filter = None;
+                }
+                app.set_toast(tf(lang, "Removed {} from the queue", &[&label]));
             }
         }
 
@@ -329,59 +382,211 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 
     ui.add_space(12.0);
 
-    // Task log — real lines from the WebSocket feed.
-    let (log, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 176.0), egui::Sense::hover());
+    // Task log — fills the remaining vertical space but leaves an 18px gap
+    // above the bottom server-status bar. Body is a vertical ScrollArea of
+    // selectable labels (text can be selected / copied) — now sourced from the
+    // persisted `app.log_store` (survives restarts, capped at 5000 entries)
+    // instead of the old in-memory 300-line ring buffer. Each row carries a
+    // delete button (×) on the right. When a row's "Logs" action is clicked,
+    // `app.ui.log_filter` narrows the view to entries tagged with that job.
+    let log_h = (ui.available_height() - 18.0).max(160.0);
+    let (log, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), log_h), egui::Sense::hover());
     ui.painter().rect_filled(log, 12.0f32, color::panel());
     ui.painter()
         .rect_stroke(log, 12.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
-    let feed = if app.ws_connected {
-        tr(lang, "TASK LOG — live feed")
-    } else {
-        tr(lang, "TASK LOG — feed offline")
+
+    let filter = app.ui.log_filter.clone();
+    let feed: String = match &filter {
+        Some(id) => tf(lang, "TASK LOG — job {}", &[id]),
+        None => {
+            if app.ws_connected {
+                tr(lang, "TASK LOG — live feed").to_string()
+            } else {
+                tr(lang, "TASK LOG — feed offline").to_string()
+            }
+        }
     };
     ui.painter().text(
         egui::pos2(log.left() + 20.0, log.top() + 24.0),
         Align2::LEFT_CENTER,
-        feed,
+        &feed,
         FontId::new(10.5, FontFamily::Proportional),
         color::text(),
     );
 
-    let total = app.ws_log.len();
-    let start = total.saturating_sub(12);
-    let lines: Vec<&String> = app
-        .ws_log
-        .iter()
-        .skip(start)
-        .map(|(_, s)| s)
-        .collect();
-    if lines.is_empty() {
-        ui.painter().text(
-            egui::pos2(log.left() + 24.0, log.top() + 52.0),
-            Align2::LEFT_CENTER,
-            tr(lang, "No live activity yet. Generate a shot to see execution logs here."),
-            FontId::new(10.5, FontFamily::Monospace),
-            color::text3(),
+    // Right side: clear-filter chip (when filtered) + line count.
+    let mut right_x = log.right() - 20.0;
+    if let Some(id) = &filter {
+        let clear_txt = tr(lang, "× all logs");
+        let cw = widgets::est_text_width(clear_txt, 10.0) + 22.0;
+        let clear_rect = Rect::from_min_size(
+            egui::pos2(right_x - cw, log.top() + 10.0),
+            egui::vec2(cw, 24.0),
         );
-    } else {
-        for (i, line) in lines.iter().enumerate() {
-            ui.painter().text(
-                egui::pos2(log.left() + 24.0, log.top() + 48.0 + i as f32 * 21.0),
-                Align2::LEFT_CENTER,
-                line.as_str(),
-                FontId::new(10.0, FontFamily::Monospace),
-                color::teal().linear_multiply(0.9),
-            );
-        }
-    }
-    if total > 12 {
+        let clear_resp = ui.interact(
+            clear_rect,
+            ui.id().with(("log-clear", id)),
+            egui::Sense::click(),
+        );
+        let hov = clear_resp.hovered();
+        ui.painter().rect_filled(
+            clear_rect,
+            6.0f32,
+            if hov { color::card() } else { Color32::TRANSPARENT },
+        );
+        ui.painter().rect_stroke(clear_rect, 6.0f32, Stroke::new(1.0, color::border()), StrokeKind::Middle);
         ui.painter().text(
-            egui::pos2(log.right() - 20.0, log.top() + 24.0),
+            clear_rect.center(),
+            Align2::CENTER_CENTER,
+            clear_txt,
+            FontId::new(10.0, FontFamily::Proportional),
+            color::text2(),
+        );
+        if clear_resp.clicked() {
+            app.ui.log_filter = None;
+        }
+        right_x = clear_rect.left() - 12.0;
+    }
+
+    // Collect entries from the persisted store, narrowed to the selected job
+    // when a filter is active (matched on the entry's full prompt_id via its
+    // short id — more robust than matching the display string prefix).
+    // Owned clones are collected so rendering can mutate `app` (delete) without
+    // a borrow conflict.
+    let filtered: Vec<(String, String)> = app
+        .log_store
+        .entries()
+        .iter()
+        .filter(|e| {
+            filter
+                .as_ref()
+                .map(|sid| {
+                    e.prompt_id
+                        .as_ref()
+                        .map(|p| short_id(p))
+                        .as_deref()
+                        == Some(sid.as_str())
+                })
+                .unwrap_or(true)
+        })
+        .map(|e| (e.id.clone(), e.line.clone()))
+        .collect();
+    let total = filtered.len();
+    const DISPLAY_CAP: usize = 1000;
+    let truncated = filter.is_none() && total > DISPLAY_CAP;
+    let display: std::ops::Range<usize> = if truncated {
+        (total - DISPLAY_CAP)..total
+    } else {
+        0..total
+    };
+
+    if total > 0 {
+        let count_txt = if truncated {
+            tf(lang, "showing last {} of {}", &[&DISPLAY_CAP, &total])
+        } else {
+            tf(lang, "{} lines", &[&total])
+        };
+        ui.painter().text(
+            egui::pos2(right_x, log.top() + 24.0),
             Align2::RIGHT_CENTER,
-            &tf(lang, "showing last {} of {} lines", &[&12usize, &total]),
+            &count_txt,
             FontId::new(9.0, FontFamily::Proportional),
             color::text3(),
         );
+    }
+
+    // Scrollable + selectable body inside the panel, below the title row.
+    let body_rect = Rect::from_min_max(
+        egui::pos2(log.left() + 14.0, log.top() + 40.0),
+        egui::pos2(log.right() - 14.0, log.bottom() - 12.0),
+    );
+    let mut body_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+
+    if total == 0 {
+        let msg = if filter.is_some() {
+            tr(lang, "No logs captured for this job yet.")
+        } else {
+            tr(lang, "No live activity yet. Generate a shot to see execution logs here.")
+        };
+        body_ui.add(
+            egui::Label::new(
+                egui::RichText::new(msg)
+                    .font(FontId::new(10.0, FontFamily::Monospace))
+                    .color(color::text2()),
+            )
+            .selectable(true),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(&mut body_ui, |ui| {
+                if truncated {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tf(
+                                lang,
+                                "— showing last {} of {} —",
+                                &[&DISPLAY_CAP, &total],
+                            ))
+                            .font(FontId::new(9.0, FontFamily::Proportional))
+                            .color(color::text3()),
+                        ),
+                    );
+                    ui.add_space(2.0);
+                }
+                for idx in display {
+                    let (id, line) = &filtered[idx];
+                    // Row: delete chip pinned to the right edge (always visible —
+                    // bordered box, bright ×), selectable text fills the remaining
+                    // width and wraps for multi-line traces.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::click());
+                        let hov = btn_resp.hovered();
+                        // Always-on faint background + border so the delete
+                        // control is impossible to miss; brightens on hover.
+                        ui.painter().rect_filled(
+                            btn_rect,
+                            5.0,
+                            if hov {
+                                color::card()
+                            } else {
+                                color::card().linear_multiply(0.55)
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            5.0,
+                            Stroke::new(1.0, if hov { color::text2() } else { color::border() }),
+                            StrokeKind::Middle,
+                        );
+                        ui.painter().text(
+                            btn_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::new(14.0, FontFamily::Proportional),
+                            if hov { color::text() } else { color::text2() },
+                        );
+                        if btn_resp.clicked() {
+                            app.delete_log(id);
+                            app.set_toast(tr(lang, "Log deleted"));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line.as_str())
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(color::teal().linear_multiply(0.9)),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                }
+            });
     }
 }
 
@@ -556,12 +761,18 @@ fn live_rows(app: &H3App) -> Vec<QueueRow> {
 
     for item in &running {
         if let Some(pid) = item.get("prompt_id").and_then(|x| x.as_str()) {
+            if app.local.is_dismissed(pid) {
+                continue;
+            }
             active.insert(pid.to_string());
             rows.push(active_row(app, pid, RowStatus::Running, now, 0));
         }
     }
     for (i, item) in pending.iter().enumerate() {
         if let Some(pid) = item.get("prompt_id").and_then(|x| x.as_str()) {
+            if app.local.is_dismissed(pid) {
+                continue;
+            }
             active.insert(pid.to_string());
             rows.push(active_row(app, pid, RowStatus::Queued, now, i + 1));
         }
@@ -572,6 +783,9 @@ fn live_rows(app: &H3App) -> Vec<QueueRow> {
         entries.sort_by(|a, b| b.0.cmp(a.0));
         for (pid, entry) in entries {
             if active.contains(pid.as_str()) {
+                continue;
+            }
+            if app.local.is_dismissed(pid) {
                 continue;
             }
             let status = match entry.get("status") {

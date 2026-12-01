@@ -120,6 +120,10 @@ pub struct AppLocalState {
     /// UI language — "en" (default) or "zh".
     #[serde(default = "default_language")]
     pub language: String,
+    /// prompt_ids the user has dismissed from the generation queue. Persisted
+    /// so removed rows stay gone across restarts and re-polls of /history.
+    #[serde(default)]
+    pub dismissed_jobs: Vec<String>,
 }
 
 fn default_language() -> String {
@@ -224,25 +228,11 @@ impl AppLocalState {
             },
         ];
 
-        // Characters live inside projects. char_001 is seeded with a few
-        // assets so the project → character → asset relationship is visible.
-        let asset = |id: &str, filename: &str, role: &str, origin: &str, source: &str| CharacterAsset {
-            id: id.into(),
-            filename: filename.into(),
-            name: filename.into(),
-            role: role.into(),
-            origin: origin.into(),
-            source: source.into(),
-            created_at: "seed".into(),
-        };
-        let xiao_mei_assets = vec![
-            asset("a-front", "front.png", "front", "input", "upload"),
-            asset("a-cutout", "front_cutout.png", "cutout", "output", "remove_bg"),
-            asset("a-4view", "4view_grid.png", "4view", "output", "multi_view"),
-            asset("a-cine", "cinematic_bamboo.png", "cinematic", "output", "cinematic"),
-        ];
+        // Characters live inside projects. Seed characters start asset-free:
+        // reference materials are managed in the asset library (素材库), not
+        // planted here as phantom files that never resolve to a real texture.
         let characters: Vec<CharacterRecord> = vec![
-            CharacterRecord { id: "char_001".into(), name: "Xiao Mei".into(), role: "Swordswoman".into(), consistency: 92.0, accent: "teal".into(), updated_at: "4m ago".into(), refs: 4, assets: xiao_mei_assets },
+            CharacterRecord { id: "char_001".into(), name: "Xiao Mei".into(), role: "Swordswoman".into(), consistency: 92.0, accent: "teal".into(), updated_at: "4m ago".into(), refs: 0, assets: vec![] },
             CharacterRecord { id: "char_002".into(), name: "Uncle Chen".into(), role: "Village Elder".into(), consistency: 88.0, accent: "indigo".into(), updated_at: "2h ago".into(), refs: 0, assets: vec![] },
             CharacterRecord { id: "char_003".into(), name: "Captain Zhao".into(), role: "Border Guard".into(), consistency: 74.0, accent: "amber".into(), updated_at: "5m ago".into(), refs: 0, assets: vec![] },
             CharacterRecord { id: "char_004".into(), name: "Bamboo Spirit".into(), role: "Forest Entity".into(), consistency: 81.0, accent: "purple".into(), updated_at: "6m ago".into(), refs: 0, assets: vec![] },
@@ -293,6 +283,7 @@ impl AppLocalState {
             selected_shot_id: Some("shot-01-03".into()),
             selected_character_id: Some("char_001".into()),
             language: "en".into(),
+            dismissed_jobs: Vec::new(),
         }
     }
 
@@ -316,6 +307,84 @@ impl AppLocalState {
         let sel = self.selected_project_id.clone()?;
         let p = self.projects.iter_mut().find(|p| p.id == sel)?;
         p.characters.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Create a new character under `project_id`, select it, persist, and
+    /// return its id. Returns `None` when the project does not exist.
+    pub fn add_character(&mut self, project_id: &str, name: &str, role: &str) -> Option<String> {
+        let id = self.push_character(project_id, name, role)?;
+        self.save();
+        Some(id)
+    }
+
+    /// In-memory only: append a character to `project_id` and select it.
+    /// Split from [`Self::add_character`] so it can be unit-tested without
+    /// touching the on-disk state file.
+    fn push_character(&mut self, project_id: &str, name: &str, role: &str) -> Option<String> {
+        let p = self.projects.iter_mut().find(|p| p.id == project_id)?;
+        let base = format!(
+            "char-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let mut id = base.clone();
+        let mut n = 1u32;
+        while p.characters.iter().any(|c| c.id == id) {
+            id = format!("{}-{}", base, n);
+            n += 1;
+        }
+        let accents = ["teal", "indigo", "amber", "purple"];
+        let accent = accents[p.characters.len() % accents.len()].to_string();
+        let role = if role.trim().is_empty() { "—".to_string() } else { role.trim().to_string() };
+        p.characters.push(CharacterRecord {
+            id: id.clone(),
+            name: name.trim().to_string(),
+            role,
+            consistency: 0.0,
+            accent,
+            updated_at: "now".into(),
+            refs: 0,
+            assets: vec![],
+        });
+        self.selected_character_id = Some(id.clone());
+        Some(id)
+    }
+
+    /// Delete a character by id from whichever project owns it. Also clears
+    /// `selected_character_id` if it pointed at the removed character (falling
+    /// back to the project's first remaining character). Returns `true` when a
+    /// character was actually removed.
+    pub fn remove_character(&mut self, id: &str) -> bool {
+        for p in &mut self.projects {
+            if let Some(pos) = p.characters.iter().position(|c| c.id == id) {
+                p.characters.remove(pos);
+                if self.selected_character_id.as_deref() == Some(id) {
+                    self.selected_character_id = p.characters.first().map(|c| c.id.clone());
+                }
+                self.save();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Mark a prompt_id as dismissed so it no longer appears in the generation
+    /// queue. Idempotent and persisted immediately. Returns true when the id
+    /// was newly added (i.e. something changed).
+    pub fn dismiss_job(&mut self, pid: &str) -> bool {
+        if self.dismissed_jobs.iter().any(|p| p == pid) {
+            return false;
+        }
+        self.dismissed_jobs.push(pid.to_string());
+        self.save();
+        true
+    }
+
+    /// Whether a prompt_id has been dismissed from the queue.
+    pub fn is_dismissed(&self, pid: &str) -> bool {
+        self.dismissed_jobs.iter().any(|p| p == pid)
     }
 
     /// Selected character, falling back to the first character of the current
@@ -497,6 +566,100 @@ mod tests {
         let migrated = migrate_legacy(legacy);
         assert!(migrated.get("characters").is_none());
         assert_eq!(migrated["projects"][0]["characters"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn push_character_appends_under_selected_project_and_selects_it() {
+        let mut state = AppLocalState::default_seeded();
+        let before = state.characters().len();
+        let sel_project = state.selected_project_id.clone();
+        let proj = sel_project.clone().expect("seed has a selected project");
+
+        let id = state
+            .push_character(&proj, "Test Hero", "Protagonist")
+            .expect("selected project exists");
+        assert_eq!(state.characters().len(), before + 1);
+        assert_eq!(state.selected_character_id.as_deref(), Some(id.as_str()));
+        let created = state.character(&id).expect("new character present");
+        assert_eq!(created.name, "Test Hero");
+        assert_eq!(created.role, "Protagonist");
+        assert!(created.assets.is_empty());
+        assert_eq!(created.consistency, 0.0);
+        // Attached to the same (selected) project.
+        assert_eq!(state.selected_project_id, sel_project);
+        let sel = sel_project.as_deref().unwrap_or("");
+        assert!(state
+            .projects
+            .iter()
+            .find(|p| p.id.as_str() == sel)
+            .unwrap()
+            .characters
+            .iter()
+            .any(|c| c.id == id));
+
+        // Empty role falls back to em-dash; name is trimmed.
+        let id2 = state.push_character(&proj, "  Lian  ", "   ").unwrap();
+        let c2 = state.character(&id2).unwrap();
+        assert_eq!(c2.name, "Lian");
+        assert_eq!(c2.role, "—");
+
+        // Two creations in the same millisecond still get unique ids.
+        let id3 = state.push_character(&proj, "Clone", "x").unwrap();
+        assert_ne!(id, id3);
+        assert_ne!(id2, id3);
+
+        // Returns None for a nonexistent project id.
+        assert!(state.push_character("does-not-exist", "Ghost", "?").is_none());
+    }
+
+    #[test]
+    fn remove_character_deletes_and_reselects() {
+        let mut state = AppLocalState::default_seeded();
+        let proj = state.selected_project_id.clone().unwrap();
+        let id = state.push_character(&proj, "Delete Me", "x").unwrap();
+        state.selected_character_id = Some(id.clone());
+        let before = state.characters().len();
+
+        assert!(state.remove_character(&id));
+        assert_eq!(state.characters().len(), before - 1);
+        assert!(state.character(&id).is_none());
+        // Selection falls back to the project's first remaining character.
+        assert!(state.selected_character_id.is_some());
+        assert_ne!(state.selected_character_id.as_deref(), Some(id.as_str()));
+
+        // Removing again returns false.
+        assert!(!state.remove_character(&id));
+        // Unknown id returns false.
+        assert!(!state.remove_character("nope"));
+    }
+
+    /// End-to-end: `add_character` persists the new character to the on-disk
+    /// state file. Ignored by default because it mutates the process-wide
+    /// `HOME` env var; run explicitly, single-threaded:
+    ///   cargo test -p h3-studio add_character_persists -- --ignored --test-threads=1
+    #[test]
+    #[ignore]
+    fn add_character_persists_to_state_file() {
+        let tmp = std::env::temp_dir().join("h3_test_add_char");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+
+        let mut state = AppLocalState::default_seeded();
+        let before = state.characters().len();
+        let proj = state.selected_project_id.clone().expect("seed project");
+        let id = state.add_character(&proj, "Persist Me", "Hero").expect("selected project");
+
+        let path = tmp.join(".h3-studio").join("state.json");
+        assert!(path.exists(), "state file was not written");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let saved: AppLocalState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.characters().len(), before + 1);
+        let c = saved.character(&id).expect("new character persisted");
+        assert_eq!(c.name, "Persist Me");
+        assert_eq!(c.role, "Hero");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

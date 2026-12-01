@@ -182,82 +182,91 @@ pub fn save_video(video_node: &str, prefix: &str, fps: u32) -> Value {
     json!({ "class_type": "SaveVideo", "inputs": { "video": [video_node, 0], "filename_prefix": prefix, "format": "mp4", "fps": fps } })
 }
 
-/// Video Ref2VA — h3_refmod_bamboo_s_workflow2.json
-pub struct Ref2VaParams {
-    pub image: String,
-    pub view_descriptions: [String; 4],
-    pub vae_dir: String,
+/// Video T2VA — pure text-to-video with native stereo audio
+/// (MiniMax+H3+T2V+文生视频+加速版.json). No image input is connected, so
+/// MiniMaxH3Pipeline resolves an absent `image` to mode t2va.
+///
+/// The model directory `MiniMax-H3` ships pre-quantized INT8 transformer
+/// weights (its modular_model_index.json points at transformer_int8 /
+/// transformer_ref_int8). `split_gpu` spreads transformer / int8 text-encoder /
+/// VAEs across the 3× V100 — without it everything lands on one card and OOMs.
+pub struct T2VaParams {
     pub prompt: String,
-    pub embed_frames: bool,
+    pub split_gpu: bool,
     pub fps: u32,
     pub height: u32,
     pub width: u32,
     pub num_frames: u32,
     pub seed: u32,
-    pub split_gpu: bool,
     pub steps: u32,
-    pub strength: f32,
+    pub embed_frames: bool,
+    pub prefix: String,
+}
+
+pub fn t2va_workflow(p: &T2VaParams) -> Value {
+    json!({
+        "pipeline": {
+            "class_type": "MiniMaxH3Pipeline",
+            "inputs": {
+                "minimax_h3_model": "MiniMax-H3",
+                "mode": "t2va",
+                "prompt": p.prompt,
+                "embed_frames": p.embed_frames,
+                "fps": p.fps,
+                "height": p.height,
+                "width": p.width,
+                "num_frames": p.num_frames,
+                "seed": p.seed,
+                "steps": p.steps,
+                "split_gpu": p.split_gpu,
+                "output_subfolder": null
+            }
+        },
+        "save": save_video("pipeline", &p.prefix, p.fps)
+    })
+}
+
+/// Video Ref2VA — reference-image-guided video with audio
+/// (MiniMax+H3+多参生视频+加速版.json → MiniMaxH3Pipeline mode=ref2va).
+/// The selected image is passed as the reference; the INT8 model dir + 3-GPU
+/// split keep it within 3× V100 32 GB.
+pub struct Ref2VaParams {
+    pub reference_image: String,
+    pub prompt: String,
+    pub split_gpu: bool,
+    pub fps: u32,
+    pub height: u32,
+    pub width: u32,
+    pub num_frames: u32,
+    pub seed: u32,
+    pub steps: u32,
+    pub embed_frames: bool,
     pub prefix: String,
 }
 
 pub fn ref2va_workflow(p: &Ref2VaParams) -> Value {
-    let names = ["bw_view_front", "bw_view_side", "bw_view_back", "bw_view_top"];
-    // LoadImage ×4 → RefModExtract ×4
-    let mut graph = serde_json::Map::new();
-    let extract_ids: Vec<String> = vec!["extract_1", "extract_2", "extract_3", "extract_4"].iter().map(|s| s.to_string()).collect();
-    for (i, name) in names.iter().enumerate() {
-        let load_id = format!("load_{}", i + 1);
-        graph.insert(load_id.clone(), json!({
-            "class_type": "LoadImage", "inputs": { "image": p.image }
-        }));
-        graph.insert(format!("extract_{}", i + 1), json!({
-            "class_type": "MiniMaxH3RefModExtract",
+    json!({
+        "load_ref": { "class_type": "LoadImage", "inputs": { "image": p.reference_image } },
+        "pipeline": {
+            "class_type": "MiniMaxH3Pipeline",
             "inputs": {
-                "image": [load_id, 0],
-                "name": name,
-                "vae_dir": p.vae_dir,
-                "concept_type": "appearance",
-                "description": p.view_descriptions[i],
-                "identity": 500,
-                "mode": "encode",
-                "pool": 16,
-                "resolution": 2048
+                "minimax_h3_model": "MiniMax-H3",
+                "mode": "ref2va",
+                "prompt": p.prompt,
+                "image": ["load_ref", 0],
+                "embed_frames": p.embed_frames,
+                "fps": p.fps,
+                "height": p.height,
+                "width": p.width,
+                "num_frames": p.num_frames,
+                "seed": p.seed,
+                "steps": p.steps,
+                "split_gpu": p.split_gpu,
+                "output_subfolder": null
             }
-        }));
-    }
-    graph.insert("merge".to_string(), json!({
-        "class_type": "MiniMaxH3RefModsMerge",
-        "inputs": {
-            "mods_1": [extract_ids[0], 0],
-            "mods_2": [extract_ids[1], 0],
-            "mods_3": [extract_ids[2], 0],
-            "mods_4": [extract_ids[3], 0]
-        }
-    }));
-    graph.insert("apply".to_string(), json!({
-        "class_type": "MiniMaxH3RefModApply",
-        "inputs": { "mods": ["merge", 0], "vae_dir": p.vae_dir, "strength": p.strength }
-    }));
-    graph.insert("pipeline".to_string(), json!({
-        "class_type": "MiniMaxH3Pipeline",
-        "inputs": {
-            "minimax_h3_model": "MiniMax-H3",
-            "mode": "ref2va",
-            "prompt": p.prompt,
-            "embed_frames": p.embed_frames,
-            "fps": p.fps,
-            "height": p.height,
-            "image": ["apply", 0],
-            "num_frames": p.num_frames,
-            "output_subfolder": null,
-            "seed": p.seed,
-            "split_gpu": p.split_gpu,
-            "steps": p.steps,
-            "width": p.width
-        }
-    }));
-    graph.insert("save".to_string(), save_video("pipeline", &p.prefix, p.fps));
-    Value::Object(graph)
+        },
+        "save": save_video("pipeline", &p.prefix, p.fps)
+    })
 }
 
 /// Video FL2VA — first/last frame + prompt (i2va mode).
@@ -265,6 +274,7 @@ pub struct Fl2VaParams {
     pub first_frame: String,
     pub last_frame: String,
     pub prompt: String,
+    pub split_gpu: bool,
     pub fps: u32,
     pub height: u32,
     pub width: u32,
@@ -297,6 +307,7 @@ pub fn fl2va_workflow(p: &Fl2VaParams) -> Value {
             "num_frames": p.num_frames,
             "seed": p.seed,
             "steps": p.steps,
+            "split_gpu": p.split_gpu,
             "width": p.width,
             "output_subfolder": null
         }
