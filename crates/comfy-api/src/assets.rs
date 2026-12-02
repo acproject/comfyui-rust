@@ -55,6 +55,7 @@ pub struct AssetFilters {
     pub source: Option<String>,
     pub asset_type: Option<String>,
     pub folder_id: Option<i64>,
+    pub project_id: Option<String>,
     pub search: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -66,6 +67,7 @@ impl Default for AssetFilters {
             source: None,
             asset_type: None,
             folder_id: None,
+            project_id: None,
             search: None,
             limit: Some(500),
             offset: None,
@@ -163,6 +165,7 @@ impl AssetManager {
         data: &[u8],
         filename: &str,
         subfolder: &str,
+        project_id: Option<&str>,
     ) -> Result<i64, String> {
         let asset_type = Self::guess_asset_type(filename);
         let type_dir = Self::type_subdir(asset_type);
@@ -233,6 +236,7 @@ impl AssetManager {
             tags: "[]".to_string(),
             custom_folder_id: None,
             meta: "{}".to_string(),
+            project_id: project_id.map(|s| s.to_string()),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -253,6 +257,7 @@ impl AssetManager {
         filename: &str,
         subfolder: &str,
         prompt_id: Option<&str>,
+        project_id: Option<&str>,
     ) -> Result<i64, String> {
         let asset_type = Self::guess_asset_type(filename);
 
@@ -293,6 +298,7 @@ impl AssetManager {
             tags: "[]".to_string(),
             custom_folder_id: None,
             meta: "{}".to_string(),
+            project_id: project_id.map(|s| s.to_string()),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -310,6 +316,7 @@ impl AssetManager {
                 filters.source.as_deref(),
                 filters.asset_type.as_deref(),
                 filters.folder_id,
+                filters.project_id.as_deref(),
                 filters.search.as_deref(),
                 filters.limit,
                 filters.offset,
@@ -481,6 +488,7 @@ impl AssetManager {
                                     tags: "[]".to_string(),
                                     custom_folder_id: None,
                                     meta: "{}".to_string(),
+                                    project_id: None,
                                     created_at: now.clone(),
                                     updated_at: now,
                                 };

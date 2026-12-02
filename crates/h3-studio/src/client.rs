@@ -27,7 +27,16 @@ impl ComfyClient {
     }
 
     fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
-        let resp = self.http.get(self.url(path)).send().map_err(|e| e.to_string())?;
+        self.get_json_timeout(path, Duration::from_secs(30))
+    }
+
+    fn get_json_timeout(&self, path: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+        let resp = self
+            .http
+            .get(self.url(path))
+            .timeout(timeout)
+            .send()
+            .map_err(|e| e.to_string())?;
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("GET {} → HTTP {}", path, status));
@@ -53,10 +62,16 @@ impl ComfyClient {
         self.http.get(self.url("/config")).timeout(Duration::from_secs(3)).send().map(|r| r.status().is_success()).unwrap_or(false)
     }
 
-    pub fn submit_prompt(&self, workflow: serde_json::Value, client_id: &str) -> Result<serde_json::Value, String> {
+    pub fn submit_prompt(&self, workflow: serde_json::Value, client_id: &str, project_id: Option<&str>) -> Result<serde_json::Value, String> {
+        // Forward the active project in extra_data so the worker can tag any
+        // generated output assets with it (enables filtering by project).
+        let mut extra_data = serde_json::json!({"h3_studio": true});
+        if let Some(pid) = project_id {
+            extra_data["project_id"] = serde_json::Value::String(pid.to_string());
+        }
         self.post_json("/prompt", serde_json::json!({
             "prompt": workflow,
-            "extra_data": {"h3_studio": true},
+            "extra_data": extra_data,
             "client_id": client_id,
         }))
     }
@@ -70,7 +85,11 @@ impl ComfyClient {
     }
 
     pub fn history_recent(&self) -> Result<serde_json::Value, String> {
-        self.get_json("/history")
+        // /history can hang when an entry embeds huge node outputs (e.g. the
+        // H3 pipeline's `frames` array); fail fast so the poll thread isn't
+        // blocked for the full 30s client timeout. The queue still shows
+        // completed jobs via local WS tracking even if this returns an error.
+        self.get_json_timeout("/history", Duration::from_secs(3))
     }
 
     /// Interrupt the prompt currently executing on the server — stops the
@@ -106,6 +125,18 @@ impl ComfyClient {
         self.get_json("/assets?limit=500")
     }
 
+    pub fn delete_asset(&self, id: i64) -> Result<(), String> {
+        let resp = self
+            .http
+            .delete(self.url(&format!("/assets/{}", id)))
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("delete asset {} → HTTP {}", id, resp.status()));
+        }
+        Ok(())
+    }
+
     pub fn list_input_images(&self) -> Result<serde_json::Value, String> {
         self.get_json("/input_images")
     }
@@ -137,9 +168,12 @@ impl ComfyClient {
         resp.bytes().map_err(|e| e.to_string()).map(|b| b.to_vec())
     }
 
-    pub fn upload_asset(&self, file_bytes: Vec<u8>, filename: &str) -> Result<serde_json::Value, String> {
+    pub fn upload_asset(&self, file_bytes: Vec<u8>, filename: &str, project_id: Option<&str>) -> Result<serde_json::Value, String> {
         let part = Part::bytes(file_bytes).file_name(filename.to_string());
-        let form = Form::new().part("file", part);
+        let mut form = Form::new().part("file", part);
+        if let Some(pid) = project_id {
+            form = form.text("project_id", pid.to_string());
+        }
         let resp = self.http.post(self.url("/assets/upload")).multipart(form).send().map_err(|e| e.to_string())?;
         let status = resp.status();
         let text = resp.text().map_err(|e| e.to_string())?;

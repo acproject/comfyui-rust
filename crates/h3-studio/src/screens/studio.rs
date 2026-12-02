@@ -90,6 +90,9 @@ pub struct StudioParams {
     pub seed: u32,
     pub embed_frames: bool,
     pub split_gpu: bool,
+    /// 加载 MiniMax-H3-INT8-CONVROT 的 4 步 turbo LoRA（叠加在 int8 transformer
+    /// 之上），把采样步数从 ~20 降到 4。开启时建议步数 = 4。
+    pub turbo_lora: bool,
 }
 
 impl Default for StudioParams {
@@ -106,6 +109,7 @@ impl Default for StudioParams {
             seed: 42,
             embed_frames: true,
             split_gpu: true,
+            turbo_lora: false,
         }
     }
 }
@@ -456,7 +460,21 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
     ui.horizontal(|ui| {
         ui.checkbox(&mut p.embed_frames, tr(lang, "Embed frames"));
         ui.checkbox(&mut p.split_gpu, tr(lang, "Split GPU (3×V100)"));
+        if ui
+            .checkbox(&mut p.turbo_lora, tr(lang, "Turbo LoRA"))
+            .changed()
+            && p.turbo_lora
+        {
+            // The 4-step turbo adapter is trained for ~4 sampling steps.
+            p.steps = 4;
+        }
     });
+    if p.turbo_lora && p.steps != 4 {
+        ui.colored_label(
+            color::teal(),
+            egui::RichText::new(tr(lang, "Turbo LoRA hint")).size(9.0),
+        );
+    }
 }
 
 /// MODEL card — read-only list of exactly which components the submitted
@@ -491,10 +509,12 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
     let split_gpu = s.split_gpu;
     let (width, height, num_frames, steps) = (s.width, s.height, s.num_frames(), s.steps);
     let (fps, seed, embed_frames) = (s.fps, s.seed, s.embed_frames);
+    let turbo_lora = s.turbo_lora;
     match mode {
         StudioMode::T2VA => {
             let p = crate::workflows::T2VaParams {
                 prompt, split_gpu, fps, height, width, num_frames, seed, steps, embed_frames,
+                turbo_lora,
                 prefix: "h3_t2va".into(),
             };
             crate::workflows::t2va_workflow(&p)
@@ -504,6 +524,7 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
                 first_frame: image.clone(),
                 last_frame: image.clone(),
                 prompt, split_gpu, fps, height, width, num_frames, seed, steps, embed_frames,
+                turbo_lora,
                 prefix: "h3_fl2va".into(),
             };
             crate::workflows::fl2va_workflow(&p)
@@ -512,6 +533,7 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
             let p = crate::workflows::Ref2VaParams {
                 reference_image: image.clone(),
                 prompt, split_gpu, fps, height, width, num_frames, seed, steps, embed_frames,
+                turbo_lora,
                 prefix: "h3_ref2va".into(),
             };
             crate::workflows::ref2va_workflow(&p)

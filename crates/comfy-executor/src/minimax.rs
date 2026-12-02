@@ -75,6 +75,39 @@ fn resolve_model_dir(choices: &[(String, PathBuf)], label: &str) -> Option<PathB
     choices.iter().find(|(n, _)| n == label).map(|(_, p)| p.clone())
 }
 
+/// Locate the MiniMax-H3 turbo LoRA shipped in the `MiniMax-H3-INT8-CONVROT`
+/// bundle (a sibling of the model repo). Returns the first existing file for
+/// the active partition — the 4-step fl2v adapter for t2va/i2va, the 4-step
+/// ref2v adapter for ref2va — so the sampler can run ~4 steps instead of ~20.
+fn detect_turbo_lora(model_dir: &Path, mode: H3Mode) -> Option<PathBuf> {
+    let files: &[&str] = if matches!(mode, H3Mode::Ref2VA) {
+        &["minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors"]
+    } else {
+        &[
+            "minimax_h3_fl2v_turbo_4step_v0.1.safetensors",
+            "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+            "minimax_h3_fl2v_turbo_8step_v1.0_bf16.safetensors",
+        ]
+    };
+    let bases: Vec<PathBuf> = [
+        model_dir.parent().map(|p| p.join("MiniMax-H3-INT8-CONVROT")),
+        Some(model_dir.join("MiniMax-H3-INT8-CONVROT")),
+        Some(PathBuf::from(get_models_dir()).join("MiniMax-H3-INT8-CONVROT")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for base in &bases {
+        for f in files {
+            let cand = base.join(f);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve an IMAGE input value (LoadImage `{path}` / `{images:[…]}` envelope
 /// or an inline serialized `SdImage`) into decoded images.
 fn resolve_input_images(value: &Value, node_id: &str) -> Result<Vec<SdImage>, ExecutorError> {
@@ -319,6 +352,15 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
         let split_gpu = node.inputs.get("split_gpu")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // turbo_lora=true auto-loads the 4-step adapter from the sibling
+        // MiniMax-H3-INT8-CONVROT bundle; an explicit lora_path overrides it.
+        let turbo_lora = node.inputs.get("turbo_lora")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let lora_path_override = node.inputs.get("lora_path")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty());
         // Sanitize to a single relative path segment so a workflow can never
         // escape the server output root.
         let output_subfolder = node.inputs.get("output_subfolder")
@@ -419,6 +461,16 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
                 .with_split_gpu(split_gpu)
                 .with_fps(fps);
             params.mode = h3_mode;
+            // Optional turbo LoRA: an explicit lora_path wins; otherwise
+            // auto-detect the 4-step adapter next to the model repo when the
+            // workflow opted in (turbo_lora=true).
+            if let Some(lp) = lora_path_override.clone() {
+                params = params.with_lora_path(lp);
+            } else if turbo_lora {
+                if let Some(lp) = detect_turbo_lora(&model_dir, h3_mode) {
+                    params = params.with_lora_path(lp.to_string_lossy().to_string());
+                }
+            }
             if width > 0 && height > 0 {
                 params = params.with_resolution(width, height);
             } else {

@@ -50,6 +50,8 @@ pub struct UiState {
     // Assets
     pub asset_type_filter: String,
     pub asset_role_filter: String,
+    /// Which project's assets to show in the library. `None` = all projects.
+    pub asset_project_filter: Option<String>,
     pub selected_asset: Option<String>,
     /// 1-based current page for the asset library grid.
     pub asset_page: usize,

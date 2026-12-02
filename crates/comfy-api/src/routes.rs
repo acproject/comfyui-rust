@@ -2241,6 +2241,8 @@ pub struct AssetQueryParams {
     #[serde(default)]
     pub folder_id: Option<i64>,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub search: Option<String>,
     #[serde(default)]
     pub limit: Option<i64>,
@@ -2256,6 +2258,7 @@ pub async fn list_assets(
         source: params.source,
         asset_type: params.asset_type,
         folder_id: params.folder_id,
+        project_id: params.project_id,
         search: params.search,
         limit: params.limit.or(Some(500)),
         offset: params.offset,
@@ -2281,6 +2284,7 @@ pub async fn list_assets(
             "tags": tags,
             "custom_folder_id": a.custom_folder_id,
             "meta": a.meta,
+            "project_id": a.project_id,
             "created_at": a.created_at,
             "updated_at": a.updated_at,
         })
@@ -2295,6 +2299,7 @@ pub async fn upload_asset(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut filename = String::new();
     let mut subfolder = String::new();
+    let mut project_id: Option<String> = None;
     let mut data: Vec<u8> = Vec::new();
 
     while let Some(field) = multipart.next_field().await.map_err(|e| {
@@ -2311,6 +2316,11 @@ pub async fn upload_asset(
                     field.bytes().await.map_err(|e| ApiError::BadRequest(format!("Read error: {}", e)))?.to_vec(),
                 ).unwrap_or_default();
             }
+            "project_id" => {
+                project_id = String::from_utf8(
+                    field.bytes().await.map_err(|e| ApiError::BadRequest(format!("Read error: {}", e)))?.to_vec(),
+                ).ok();
+            }
             _ => {}
         }
     }
@@ -2319,7 +2329,7 @@ pub async fn upload_asset(
         return Err(ApiError::BadRequest("No file data provided".to_string()));
     }
 
-    let asset_id = state.assets.save_uploaded_asset(&data, &filename, &subfolder)
+    let asset_id = state.assets.save_uploaded_asset(&data, &filename, &subfolder, project_id.as_deref())
         .map_err(|e| ApiError::Internal(e))?;
 
     Ok(Json(json!({
@@ -2353,6 +2363,7 @@ pub async fn get_asset_by_id(
         "tags": tags,
         "custom_folder_id": asset.custom_folder_id,
         "meta": asset.meta,
+        "project_id": asset.project_id,
         "created_at": asset.created_at,
         "updated_at": asset.updated_at,
     })))

@@ -14,6 +14,17 @@ use crate::theme::color;
 use crate::ui_state::QueueFilter;
 use crate::widgets;
 
+/// Format a unix-millis timestamp as a compact `HH:MM:SS` (UTC) string for the
+/// task log prefix — lets each line carry a start/end time without a chrono
+/// dependency.
+fn fmt_ts(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let h = (secs / 3600).rem_euclid(24);
+    let m = (secs / 60).rem_euclid(60);
+    let s = secs.rem_euclid(60);
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum RowStatus {
     Running,
@@ -453,7 +464,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     // short id — more robust than matching the display string prefix).
     // Owned clones are collected so rendering can mutate `app` (delete) without
     // a borrow conflict.
-    let filtered: Vec<(String, String)> = app
+    let filtered: Vec<(String, String, u64)> = app
         .log_store
         .entries()
         .iter()
@@ -469,7 +480,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 })
                 .unwrap_or(true)
         })
-        .map(|e| (e.id.clone(), e.line.clone()))
+        .map(|e| (e.id.clone(), e.line.clone(), e.ts))
         .collect();
     let total = filtered.len();
     const DISPLAY_CAP: usize = 1000;
@@ -540,7 +551,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                     ui.add_space(2.0);
                 }
                 for idx in display {
-                    let (id, line) = &filtered[idx];
+                    let (id, line, ts) = &filtered[idx];
                     // Row: delete chip pinned to the right edge (always visible —
                     // bordered box, bright ×), selectable text fills the remaining
                     // width and wraps for multi-line traces.
@@ -576,14 +587,23 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                             app.delete_log(id);
                             app.set_toast(tr(lang, "Log deleted"));
                         }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(line.as_str())
-                                    .font(FontId::new(10.0, FontFamily::Monospace))
-                                    .color(color::teal().linear_multiply(0.9)),
-                            )
-                            .selectable(true),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(fmt_ts(*ts))
+                                        .font(FontId::new(10.0, FontFamily::Monospace))
+                                        .color(color::text3()),
+                                ),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line.as_str())
+                                        .font(FontId::new(10.0, FontFamily::Monospace))
+                                        .color(color::teal().linear_multiply(0.9)),
+                                )
+                                .selectable(true),
+                            );
+                        });
                     });
                 }
             });
@@ -744,6 +764,51 @@ fn history_row(
     }
 }
 
+/// Build a queue row from a locally-recorded terminal job (learned from
+/// WebSocket events). Mirrors [`history_row`] but doesn't need a /history
+/// entry — uses the persisted wall-clock times for elapsed and the captured
+/// output filename.
+fn local_completed_row(
+    app: &H3App,
+    pid: &str,
+    job: &crate::state::CompletedJob,
+) -> QueueRow {
+    let (label, mode) = shot_meta(app, pid, None);
+    let status = if job.status == "success" {
+        RowStatus::Done
+    } else {
+        RowStatus::Failed
+    };
+    let progress = if status == RowStatus::Done { 1.0 } else { 0.0 };
+    let stage = match status {
+        RowStatus::Done => "complete".to_string(),
+        RowStatus::Failed => job.error.clone().unwrap_or_else(|| "failed".to_string()),
+        _ => String::new(),
+    };
+    let elapsed = match (job.started_at, Some(job.completed_at)) {
+        (Some(s), Some(e)) if e >= s => fmt_elapsed(Duration::from_millis(e - s)),
+        _ => "—".to_string(),
+    };
+    // Prefer the shot's recorded output, else the locally captured filename.
+    let output = app
+        .local
+        .shot_by_prompt(pid)
+        .and_then(|(_, _, s)| s.output.clone())
+        .or_else(|| job.output.clone());
+    QueueRow {
+        id: short_id(pid),
+        label,
+        mode,
+        status,
+        progress,
+        stage,
+        elapsed,
+        gpu: "—".to_string(),
+        output,
+        prompt_id: pid.to_string(),
+    }
+}
+
 fn live_rows(app: &H3App) -> Vec<QueueRow> {
     let now = Instant::now();
     let mut rows = Vec::new();
@@ -778,6 +843,10 @@ fn live_rows(app: &H3App) -> Vec<QueueRow> {
         }
     }
 
+    // pids already emitted as rows — so the same job isn't listed twice when
+    // it appears in both /history and the local WS-derived completed map.
+    let mut seen: HashSet<String> = HashSet::new();
+
     if let Some(map) = app.history_recent.as_object() {
         let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
         entries.sort_by(|a, b| b.0.cmp(a.0));
@@ -795,10 +864,31 @@ fn live_rows(app: &H3App) -> Vec<QueueRow> {
                 _ => continue,
             };
             rows.push(history_row(app, pid, entry, status));
+            seen.insert(pid.clone());
             if rows.len() >= 80 {
                 break;
             }
         }
+    }
+
+    // Merge in terminal jobs recorded locally from WebSocket events (newest
+    // first). This is what keeps the "completed" view populated even when
+    // GET /history is unavailable or slow.
+    let mut local: Vec<(&String, &crate::state::CompletedJob)> =
+        app.local.completed_jobs.iter().collect();
+    local.sort_by(|a, b| b.1.completed_at.cmp(&a.1.completed_at));
+    for (pid, job) in local {
+        if rows.len() >= 80 {
+            break;
+        }
+        if active.contains(pid.as_str()) || seen.contains(pid) {
+            continue;
+        }
+        if app.local.is_dismissed(pid) {
+            continue;
+        }
+        rows.push(local_completed_row(app, pid, job));
+        seen.insert(pid.clone());
     }
     rows
 }

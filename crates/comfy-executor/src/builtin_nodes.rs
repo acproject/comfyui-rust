@@ -2820,16 +2820,74 @@ fn register_save_video(registry: &mut NodeRegistry) {
             let output_path = std::path::PathBuf::from(&output_dir);
             std::fs::create_dir_all(&output_path).ok();
 
-            let frames = video.get("frames")
+            let mut frames: Vec<Value> = video.get("frames")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
 
+            // H3 (and other video generators) can ship a ready-made mp4 at
+            // `path` without embedding decoded frames in the envelope
+            // (embed_frames=false, or the producer omitted frames to save
+            // memory). Prefer the embedded frames when present; otherwise fall
+            // back to the source file so saving never fails on a valid video.
+            let src_path = video.get("path").and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_file());
+
+            let ext = match format {
+                "mp4" => "mp4",
+                "webm" => "webm",
+                _ => "gif",
+            };
+            let filename = format!("{}_{}.{}", prefix, chrono::Utc::now().format("%Y%m%d_%H%M%S"), ext);
+            let filepath = output_path.join(&filename);
+
             if frames.is_empty() {
-                return Err(ExecutorError::NodeExecutionFailed {
-                    node_id: node_id.to_string(),
-                    message: "No video frames to save".to_string(),
-                });
+                if let Some(ref src) = src_path {
+                    if ext == "mp4" {
+                        // Lossless fast path: copy the source mp4 as-is (keeps
+                        // its audio track), no decode + re-encode round trip.
+                        std::fs::copy(src, &filepath).map_err(|e| {
+                            ExecutorError::NodeExecutionFailed {
+                                node_id: node_id.to_string(),
+                                message: format!("Failed to copy source video: {}", e),
+                            }
+                        })?;
+                        let fc = video.get("frame_count")
+                            .and_then(|v| v.as_i64()).unwrap_or(0);
+                        tracing::info!("SaveVideo: copied {} -> {} ({} frames)",
+                            src.display(), filepath.display(), fc);
+                        return Ok(vec![json!({
+                            "type": "video",
+                            "videos": [{
+                                "filename": filename,
+                                "subfolder": "",
+                                "type": "output",
+                                "frame_count": fc,
+                                "fps": fps,
+                            }]
+                        })]);
+                    }
+                    // webm/gif: decode the source, then transcode below.
+                    match comfy_inference::SdVideo::decode_with_ffmpeg(src, fps as i32) {
+                        Ok(decoded) => {
+                            frames = decoded.frames.iter()
+                                .map(|f| serde_json::to_value(f).unwrap_or(json!({})))
+                                .collect();
+                        }
+                        Err(e) => {
+                            return Err(ExecutorError::NodeExecutionFailed {
+                                node_id: node_id.to_string(),
+                                message: format!("Failed to decode source video frames: {}", e),
+                            });
+                        }
+                    }
+                } else {
+                    return Err(ExecutorError::NodeExecutionFailed {
+                        node_id: node_id.to_string(),
+                        message: "No video frames to save".to_string(),
+                    });
+                }
             }
 
             let sd_video = comfy_inference::SdVideo::new_without_audio(
@@ -2845,14 +2903,6 @@ fn register_save_video(registry: &mut NodeRegistry) {
                     message: "Failed to parse video frames".to_string(),
                 });
             }
-
-            let ext = match format {
-                "mp4" => "mp4",
-                "webm" => "webm",
-                _ => "gif",
-            };
-            let filename = format!("{}_{}.{}", prefix, chrono::Utc::now().format("%Y%m%d_%H%M%S"), ext);
-            let filepath = output_path.join(&filename);
 
             let encode_result = match ext {
                 "mp4" => {
@@ -7338,7 +7388,7 @@ fn register_save_video_with_audio(registry: &mut NodeRegistry) {
         let nid = node_id.to_string();
 
         Box::pin(async move {
-            let frames: Vec<comfy_inference::SdImage> = video
+            let mut frames: Vec<comfy_inference::SdImage> = video
                 .get("frames")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -7347,24 +7397,13 @@ fn register_save_video_with_audio(registry: &mut NodeRegistry) {
                         .collect()
                 })
                 .unwrap_or_default();
-            if frames.is_empty() {
-                return Err(ExecutorError::NodeExecutionFailed {
-                    node_id: nid,
-                    message: "No video frames to save".to_string(),
-                });
-            }
             let fps = video.get("fps").and_then(|v| v.as_i64()).unwrap_or(24) as i32;
 
-            // AUDIO 输入是带 path 的 envelope（H3Director / SaveAudio 契约）。
-            // 缺 path 或解析失败时按无声视频处理，不直接报错。
-            let audio_data = audio
-                .get("path")
-                .and_then(|v| v.as_str())
-                .filter(|p| !p.is_empty())
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|bytes| comfy_inference::SdAudio::from_wav_bytes(&bytes).ok());
-            let has_audio = audio_data.is_some();
-            let sd_video = comfy_inference::SdVideo::new(frames, fps, audio_data);
+            // Fall back to the source mp4 at `path` when no frames are embedded
+            // (embed_frames=false) — same fallback as SaveVideo.
+            let src_path = video.get("path").and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_file());
 
             let output_dir = std::env::var("COMFY_OUTPUT_DIR")
                 .unwrap_or_else(|_| "output".to_string());
@@ -7377,6 +7416,63 @@ fn register_save_video_with_audio(registry: &mut NodeRegistry) {
             };
             let filename = format!("{}_{}.{}", prefix, chrono::Utc::now().format("%Y%m%d_%H%M%S"), ext);
             let filepath = std::path::PathBuf::from(&output_dir).join(&filename);
+
+            if frames.is_empty() {
+                if let Some(ref src) = src_path {
+                    if ext == "mp4" {
+                        // Lossless copy keeps the source's audio track intact.
+                        std::fs::copy(src, &filepath).map_err(|e| ExecutorError::NodeExecutionFailed {
+                            node_id: nid,
+                            message: format!("Failed to copy source video: {}", e),
+                        })?;
+                        let fc = video.get("frame_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                        tracing::info!("SaveVideoWithAudio: copied {} -> {} ({} frames)",
+                            src.display(), filepath.display(), fc);
+                        return Ok(vec![json!({
+                            "type": "video",
+                            "filename": filename,
+                            "subfolder": "",
+                            "format": ext,
+                            "frame_count": fc,
+                            "fps": fps,
+                            "has_audio": true,
+                            "videos": [{
+                                "filename": filename,
+                                "subfolder": "",
+                                "type": "output",
+                                "frame_count": fc,
+                                "fps": fps,
+                                "with_audio": true,
+                            }],
+                        })]);
+                    }
+                    match comfy_inference::SdVideo::decode_with_ffmpeg(src, fps) {
+                        Ok(decoded) => frames = decoded.frames,
+                        Err(e) => {
+                            return Err(ExecutorError::NodeExecutionFailed {
+                                node_id: nid,
+                                message: format!("Failed to decode source video frames: {}", e),
+                            });
+                        }
+                    }
+                } else {
+                    return Err(ExecutorError::NodeExecutionFailed {
+                        node_id: nid,
+                        message: "No video frames to save".to_string(),
+                    });
+                }
+            }
+
+            // AUDIO 输入是带 path 的 envelope（H3Director / SaveAudio 契约）。
+            // 缺 path 或解析失败时按无声视频处理，不直接报错。
+            let audio_data = audio
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.is_empty())
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|bytes| comfy_inference::SdAudio::from_wav_bytes(&bytes).ok());
+            let has_audio = audio_data.is_some();
+            let sd_video = comfy_inference::SdVideo::new(frames, fps, audio_data);
 
             let encode_result = if ext == "webm" {
                 sd_video.encode_webm_with_ffmpeg(&filepath, fps, 30)

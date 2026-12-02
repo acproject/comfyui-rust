@@ -130,8 +130,16 @@ pub async fn run_executor(state: AppState) {
                     .broadcaster
                     .send(WsMessage::executing(&pid, None));
 
-                // Record generated assets in the asset manager
+                // Record generated assets in the asset manager. The project id
+                // is forwarded by the client in the prompt's extra_data so the
+                // generated output can be filtered by project in the asset
+                // library.
                 let pid_for_assets = prompt_id.clone();
+                let project_id_for_assets = item
+                    .extra_data
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 for (_node_id, node_output) in &result.outputs {
                     for value in &node_output.values {
                         if let Some(obj) = value.as_object() {
@@ -141,6 +149,7 @@ pub async fn run_executor(state: AppState) {
                                     filename,
                                     subfolder,
                                     Some(&pid_for_assets),
+                                    project_id_for_assets.as_deref(),
                                 ) {
                                     tracing::warn!("Failed to record generated asset '{}': {}", filename, e);
                                 }

@@ -3,6 +3,35 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
+/// Recursively strip heavyweight fields (notably the `frames` array that H3
+/// embeds in its output envelope) before persisting outputs to history. These
+/// fields are only needed transiently during execution (by downstream save
+/// nodes) and are never read back from `/history`; keeping them makes the
+/// history response multi-gigabyte and hangs GET /history.
+fn strip_large_fields(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, val) in map {
+                if key == "frames" && val.is_array() {
+                    let n = val.as_array().map(|a| a.len()).unwrap_or(0);
+                    out.insert(
+                        key.clone(),
+                        serde_json::json!({ "count": n, "omitted": true }),
+                    );
+                } else {
+                    out.insert(key.clone(), strip_large_fields(val));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(strip_large_fields).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum JobStatus {
     Pending,
@@ -120,7 +149,10 @@ impl PromptQueue {
 
                 let serialized_outputs: HashMap<String, serde_json::Value> = outputs
                     .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null)))
+                    .map(|(k, v)| {
+                        let raw = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+                        (k.clone(), strip_large_fields(&raw))
+                    })
                     .collect();
 
                 let entry = HistoryEntry {

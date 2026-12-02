@@ -89,8 +89,9 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                         let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("upload.png").to_string();
                         let toast_name = filename.clone();
                         let client = app.client.clone();
+                        let project_id = app.local.selected_project_id.clone();
                         std::thread::spawn(move || {
-                            let _ = client.upload_asset(bytes, &filename);
+                            let _ = client.upload_asset(bytes, &filename, project_id.as_deref());
                         });
                         app.set_toast(tf(lang, "Imported {} (uploading → Assets server)", &[&toast_name]));
                     }
@@ -130,19 +131,46 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 }
                 px += w + 6.0;
             }
-            // Project — clickable
+            // Project filter — narrows the grid to one project's assets (or
+            // all projects). This is a non-persisting view filter, separate
+            // from the active working project. New uploads/generations are
+            // tagged with the *active* project (app.local.selected_project_id).
             let py = filters.top() + 100.0;
             ui.painter().text(egui::pos2(filters.left() + 20.0, py), Align2::LEFT_CENTER, tr(lang, "Project:"), FontId::new(10.5, FontFamily::Proportional), color::text2());
-            let pr = Rect::from_min_size(egui::pos2(filters.left() + 86.0, py - 11.0), egui::vec2(widgets::est_text_width("Bamboo Grove", 9.5) + 22.0, 22.0));
-            if click_pill(ui, pr, ui.id().with("f-project"), "Bamboo Grove", true) {
-                app.set_toast(tr(lang, "Project filter — Bamboo Grove (only project)").to_string());
-            }
+            let pr = Rect::from_min_size(egui::pos2(filters.left() + 86.0, py - 12.0), egui::vec2(234.0, 24.0));
+            let _ = ui.allocate_ui_at_rect(pr, |ui| {
+                let projects: Vec<(String, String)> = app
+                    .local
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect();
+                let mut sel = app.ui.asset_project_filter.clone();
+                let sel_name = sel
+                    .as_deref()
+                    .and_then(|id| projects.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()))
+                    .unwrap_or_else(|| tr(lang, "All projects").to_string());
+                egui::ComboBox::from_id_salt("asset-project")
+                    .selected_text(sel_name)
+                    .width(234.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut sel, None, tr(lang, "All projects").to_string());
+                        for (id, name) in &projects {
+                            ui.selectable_value(&mut sel, Some(id.clone()), name.as_str());
+                        }
+                    });
+                if sel != app.ui.asset_project_filter {
+                    app.ui.asset_project_filter = sel;
+                    app.ui.asset_page = 1;
+                }
+            });
         });
 
         // Asset library
         ui.add_space(14.0);
         ui.vertical(|ui| {
             struct Card {
+                id: i64,
                 key: String,
                 name: String,
                 role: String,
@@ -151,6 +179,7 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 audio: bool,
                 asset_type: String,
                 tags: Vec<String>,
+                project_id: Option<String>,
             }
 
             // ---- Build the candidate list from real server data ----
@@ -160,7 +189,8 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
             // is not connected), which the empty-state UI below reflects.
             let assets_arr = app.assets.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let mut candidates: Vec<Card> = Vec::new();
-            for (i, asset) in assets_arr.iter().enumerate() {
+            for asset in assets_arr.iter() {
+                let id = asset.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let at = asset
                     .get("asset_type")
                     .and_then(|t| t.as_str())
@@ -176,7 +206,8 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                     })
                     .unwrap_or_default();
                 candidates.push(Card {
-                    key: format!("asset-{}", i),
+                    id,
+                    key: format!("asset-{}", id),
                     name: asset
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -192,14 +223,26 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                     audio: at == "audio",
                     asset_type: at,
                     tags,
+                    project_id: asset
+                        .get("project_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
                 });
             }
 
             let type_filter = app.ui.asset_type_filter.clone();
             let role_filter = app.ui.asset_role_filter.clone();
+            let project_filter = app.ui.asset_project_filter.clone();
             let mut filtered: Vec<Card> = candidates
                 .into_iter()
-                .filter(|c| type_matches(&type_filter, &c.asset_type) && role_matches(&role_filter, &c.tags))
+                .filter(|c| {
+                    type_matches(&type_filter, &c.asset_type)
+                        && role_matches(&role_filter, &c.tags)
+                        && project_filter
+                            .as_deref()
+                            .map(|pid| c.project_id.as_deref() == Some(pid))
+                            .unwrap_or(true)
+                })
                 .collect();
             let total = filtered.len();
 
@@ -244,7 +287,18 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 );
             }
 
+            // project_id → display name, for the per-card project tag.
+            let project_names: std::collections::HashMap<String, String> = app
+                .local
+                .projects
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
             let mut picked_asset: Option<String> = None;
+            // (asset id, texture key, display name) collected when a card's
+            // delete × is clicked — handled after the grid to avoid borrow
+            // conflicts inside the nested closures.
+            let mut picked_delete: Option<(i64, String, String)> = None;
             // Allocate a fixed-height region for the grid (capped at 768px,
             // and at the available window height) so the grid scrolls
             // internally and the header + pagination stay visible. An explicit
@@ -269,6 +323,14 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                                         ui.painter().rect_filled(rect, 10.0f32, if hov { color::card() } else { color::panel() });
                                         ui.painter().rect_stroke(rect, 10.0f32, Stroke::new(if is_sel { 1.6 } else { 1.0 }, if is_sel { color::indigo() } else { color::border() }), StrokeKind::Middle);
                                         ui.painter().rect_filled(Rect::from_min_size(rect.min, egui::vec2(rect.width(), 4.0)), 3.0f32, accent);
+                                        // Project tag (top-left) — shows which project this asset belongs to.
+                                        if let Some(pname) = card.project_id.as_deref().and_then(|pid| project_names.get(pid)) {
+                                            let tag = truncate(pname, 16);
+                                            let tw = widgets::est_text_width(&tag, 9.0) + 12.0;
+                                            let tag_rect = Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.top() + 10.0), egui::vec2(tw, 16.0));
+                                            ui.painter().rect_filled(tag_rect, 4.0f32, color::indigo().linear_multiply(0.28));
+                                            ui.painter().text(tag_rect.center(), Align2::CENTER_CENTER, &tag, FontId::new(9.0, FontFamily::Proportional), color::text());
+                                        }
                                         let thumb = Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.top() + 14.0), egui::vec2(rect.width() - 20.0, 100.0));
                                         if let Some(tex) = app.textures.peek(&card.key) {
                                             ui.painter().rect_filled(thumb, 6.0f32, color::thumb());
@@ -285,7 +347,15 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                                         }
                                         ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 30.0), Align2::LEFT_CENTER, &truncate(&card.name, 28), FontId::new(11.0, FontFamily::Proportional), color::text());
                                         ui.painter().text(egui::pos2(rect.left() + 14.0, rect.bottom() - 12.0), Align2::LEFT_CENTER, &card.role, FontId::new(9.5, FontFamily::Proportional), color::text2());
-                                        if response.clicked() {
+                                        // Delete button — top-right corner of the card.
+                                        let del_rect = Rect::from_min_size(egui::pos2(rect.right() - 26.0, rect.top() + 8.0), egui::vec2(20.0, 20.0));
+                                        let del_resp = ui.interact(del_rect, ui.id().with(("del", card.id)), Sense::click());
+                                        let del_hov = del_resp.hovered();
+                                        ui.painter().rect_filled(del_rect, 5.0f32, if del_hov { color::red_dim() } else { Color32::TRANSPARENT });
+                                        ui.painter().text(del_rect.center(), Align2::CENTER_CENTER, "×", FontId::new(15.0, FontFamily::Proportional), if del_hov { color::red() } else { color::text3() });
+                                        if del_resp.clicked() {
+                                            picked_delete = Some((card.id, card.key.clone(), card.name.clone()));
+                                        } else if response.clicked() {
                                             picked_asset = Some(card.key.clone());
                                             if !card.rel_path.is_empty() {
                                                 let kind = crate::media::kind_from_name(&card.name);
@@ -307,6 +377,10 @@ fn draw_content(app: &mut H3App, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
             if let Some(k) = picked_asset {
                 app.ui.selected_asset = Some(k.clone());
                 app.set_toast(tf(lang, "Selected asset · {}", &[&k]));
+            }
+            if let Some((id, key, name)) = picked_delete {
+                app.delete_asset(id, &key);
+                app.set_toast(tf(lang, "Deleted asset · {}", &[&name]));
             }
 
             // Centered pagination + quick-jump bar (matches the design mockup).

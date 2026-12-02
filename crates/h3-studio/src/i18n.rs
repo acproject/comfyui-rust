@@ -256,6 +256,8 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "🎲 random" => "🎲 随机",
             "Embed frames" => "嵌入帧",
             "Split GPU (3×V100)" => "GPU 拆分 (3×V100)",
+            "Turbo LoRA" => "Turbo LoRA（4步加速）",
+            "Turbo LoRA hint" => "已开启 turbo LoRA，建议把步数设为 4 以获得最大提速",
             "MODEL" => "模型",
             "Pipeline" => "管线",
             "Model" => "模型",

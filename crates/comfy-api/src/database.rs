@@ -72,6 +72,7 @@ impl Database {
                 tags             TEXT DEFAULT '[]',
                 custom_folder_id INTEGER,
                 meta             TEXT DEFAULT '{}',
+                project_id       TEXT,
                 created_at       TEXT NOT NULL,
                 updated_at       TEXT NOT NULL,
                 FOREIGN KEY (custom_folder_id) REFERENCES custom_folders(id) ON DELETE SET NULL
@@ -105,6 +106,28 @@ impl Database {
                 ON agent_sessions(updated_at);
             "
         ).map_err(DatabaseError::Sqlite)?;
+        // Migrate older databases: add columns introduced after the initial
+        // schema. SQLite has no ADD COLUMN IF NOT EXISTS, so check first.
+        Self::ensure_column(&conn, "assets", "project_id", "TEXT")?;
+        Ok(())
+    }
+
+    /// Add `col` (with type `ty`) to `table` if it doesn't already exist.
+    fn ensure_column(conn: &Connection, table: &str, col: &str, ty: &str) -> Result<(), DatabaseError> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({})", table))
+            .map_err(DatabaseError::Sqlite)?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(DatabaseError::Sqlite)?
+            .any(|name| name.map(|n| n == col).unwrap_or(false));
+        if !has_col {
+            conn.execute(
+                &format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, ty),
+                [],
+            )
+            .map_err(DatabaseError::Sqlite)?;
+        }
         Ok(())
     }
 
@@ -172,8 +195,8 @@ impl Database {
         conn.execute(
             "INSERT OR IGNORE INTO assets
              (name, relative_path, source, asset_type, subfolder, file_size, content_type,
-              prompt_id, workflow_id, tags, custom_folder_id, meta, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              prompt_id, workflow_id, tags, custom_folder_id, meta, project_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 record.name,
                 record.relative_path,
@@ -187,6 +210,7 @@ impl Database {
                 record.tags,
                 record.custom_folder_id,
                 record.meta,
+                record.project_id,
                 record.created_at,
                 record.updated_at,
             ],
@@ -210,7 +234,7 @@ impl Database {
         let result = conn.query_row(
             "SELECT id, name, relative_path, source, asset_type, subfolder,
                     file_size, content_type, prompt_id, workflow_id, tags,
-                    custom_folder_id, meta, created_at, updated_at
+                    custom_folder_id, meta, project_id, created_at, updated_at
              FROM assets WHERE id = ?1",
             params![id],
             |row| {
@@ -228,8 +252,9 @@ impl Database {
                     tags: row.get(10)?,
                     custom_folder_id: row.get(11)?,
                     meta: row.get(12)?,
-                    created_at: row.get(13)?,
-                    updated_at: row.get(14)?,
+                    project_id: row.get(13)?,
+                    created_at: row.get(14)?,
+                    updated_at: row.get(15)?,
                 })
             },
         );
@@ -245,7 +270,7 @@ impl Database {
         let result = conn.query_row(
             "SELECT id, name, relative_path, source, asset_type, subfolder,
                     file_size, content_type, prompt_id, workflow_id, tags,
-                    custom_folder_id, meta, created_at, updated_at
+                    custom_folder_id, meta, project_id, created_at, updated_at
              FROM assets WHERE relative_path = ?1",
             params![relative_path],
             |row| {
@@ -263,8 +288,9 @@ impl Database {
                     tags: row.get(10)?,
                     custom_folder_id: row.get(11)?,
                     meta: row.get(12)?,
-                    created_at: row.get(13)?,
-                    updated_at: row.get(14)?,
+                    project_id: row.get(13)?,
+                    created_at: row.get(14)?,
+                    updated_at: row.get(15)?,
                 })
             },
         );
@@ -280,6 +306,7 @@ impl Database {
         source: Option<&str>,
         asset_type: Option<&str>,
         folder_id: Option<i64>,
+        project_id: Option<&str>,
         search: Option<&str>,
         limit: Option<i64>,
         offset: Option<i64>,
@@ -288,7 +315,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, name, relative_path, source, asset_type, subfolder,
                     file_size, content_type, prompt_id, workflow_id, tags,
-                    custom_folder_id, meta, created_at, updated_at
+                    custom_folder_id, meta, project_id, created_at, updated_at
              FROM assets WHERE 1=1",
         );
         let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -307,6 +334,11 @@ impl Database {
         if let Some(fid) = folder_id {
             sql.push_str(&format!(" AND custom_folder_id = ?{}", param_idx));
             param_values.push(Box::new(fid));
+            param_idx += 1;
+        }
+        if let Some(pid) = project_id {
+            sql.push_str(&format!(" AND project_id = ?{}", param_idx));
+            param_values.push(Box::new(pid.to_string()));
             param_idx += 1;
         }
         if let Some(q) = search {
@@ -342,8 +374,9 @@ impl Database {
                 tags: row.get(10)?,
                 custom_folder_id: row.get(11)?,
                 meta: row.get(12)?,
-                created_at: row.get(13)?,
-                updated_at: row.get(14)?,
+                project_id: row.get(13)?,
+                created_at: row.get(14)?,
+                updated_at: row.get(15)?,
             })
         }).map_err(DatabaseError::Sqlite)?;
 
@@ -496,6 +529,7 @@ pub struct AssetRecord {
     pub tags: String,
     pub custom_folder_id: Option<i64>,
     pub meta: String,
+    pub project_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -515,6 +549,7 @@ pub struct NewAssetRecord {
     pub tags: String,
     pub custom_folder_id: Option<i64>,
     pub meta: String,
+    pub project_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

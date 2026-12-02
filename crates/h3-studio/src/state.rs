@@ -109,6 +109,26 @@ pub struct CharacterRecord {
     pub assets: Vec<CharacterAsset>,
 }
 
+/// A generation job that reached a terminal state (success or error), recorded
+/// locally from WebSocket events so the queue's "completed" view works even
+/// when GET /history is unavailable or slow. Persisted in state.json.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedJob {
+    /// "success" | "error"
+    pub status: String,
+    /// Output filename when status == "success".
+    #[serde(default)]
+    pub output: Option<String>,
+    /// Error message when status == "error".
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Wall-clock start (unix ms), if known.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// Wall-clock completion (unix ms).
+    pub completed_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppLocalState {
     pub projects: Vec<ProjectRecord>,
@@ -124,6 +144,10 @@ pub struct AppLocalState {
     /// so removed rows stay gone across restarts and re-polls of /history.
     #[serde(default)]
     pub dismissed_jobs: Vec<String>,
+    /// prompt_id → terminal job outcome, learned from WebSocket events. Lets
+    /// the queue show completed jobs without depending on GET /history.
+    #[serde(default)]
+    pub completed_jobs: std::collections::HashMap<String, CompletedJob>,
 }
 
 fn default_language() -> String {
@@ -284,6 +308,7 @@ impl AppLocalState {
             selected_character_id: Some("char_001".into()),
             language: "en".into(),
             dismissed_jobs: Vec::new(),
+            completed_jobs: std::collections::HashMap::new(),
         }
     }
 
@@ -378,6 +403,7 @@ impl AppLocalState {
             return false;
         }
         self.dismissed_jobs.push(pid.to_string());
+        self.completed_jobs.remove(pid);
         self.save();
         true
     }

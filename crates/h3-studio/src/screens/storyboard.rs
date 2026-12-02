@@ -32,7 +32,10 @@ pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_
     let num_frames = (shot.duration * fps).max(24);
     let prefix = format!("h3_{}_{:02}", shot.mode.to_lowercase(), shot.number);
     // INT8 model dir + 3-GPU split to fit 3× V100 32 GB; 1344×768, 20 steps.
-    let (width, height, steps) = (1344, 768, 20);
+    let (width, height) = (1344, 768);
+    // Reuse the studio PARAMETERS turbo toggle across all screens.
+    let turbo_lora = app.studio_params.turbo_lora;
+    let steps = if turbo_lora { 4 } else { 20 };
     match shot.mode.as_str() {
         "Ref2VA" => ref2va_workflow(&Ref2VaParams {
             reference_image: first_frame.clone(),
@@ -45,6 +48,7 @@ pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_
             seed: 42,
             steps,
             embed_frames: true,
+            turbo_lora,
             prefix,
         }),
         _ => fl2va_workflow(&Fl2VaParams {
@@ -59,6 +63,7 @@ pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_
             seed: 42,
             steps,
             embed_frames: true,
+            turbo_lora,
             prefix,
         }),
     }

@@ -1030,6 +1030,10 @@ pub struct H3Params {
     /// 是否多卡分离部署（transformer / text_encoder / VAE 分到不同 GPU，
     /// 跨卡数据经 CPU 主机内存绕行，禁用 P2P；多卡显存不足时开启）
     pub split_gpu: bool,
+    /// 可选 LoRA 权重（.safetensors，绝对路径）。叠加在 int8 transformer
+    /// 之上，用于加载 MiniMax-H3-INT8-CONVROT 的 4 步 turbo 适配器，
+    /// 把采样步数从 ~20 降到 4。None 时不加 LoRA。
+    pub lora_path: Option<String>,
 }
 
 impl Default for H3Params {
@@ -1058,6 +1062,7 @@ impl Default for H3Params {
             variant: None,
             offload: false,
             split_gpu: false,
+            lora_path: None,
         }
     }
 }
@@ -1192,6 +1197,13 @@ impl H3Params {
     /// 启用多卡分离部署（跨卡张量经 CPU 绕行，禁用 P2P，规避单卡 OOM）
     pub fn with_split_gpu(mut self, enable: bool) -> Self {
         self.split_gpu = enable;
+        self
+    }
+
+    /// 设置可选 LoRA 权重路径（绝对路径，.safetensors）；传入空串则清除
+    pub fn with_lora_path(mut self, path: impl Into<String>) -> Self {
+        let p = path.into();
+        self.lora_path = if p.trim().is_empty() { None } else { Some(p) };
         self
     }
 

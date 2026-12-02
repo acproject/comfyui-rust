@@ -200,6 +200,7 @@ pub struct T2VaParams {
     pub seed: u32,
     pub steps: u32,
     pub embed_frames: bool,
+    pub turbo_lora: bool,
     pub prefix: String,
 }
 
@@ -219,6 +220,7 @@ pub fn t2va_workflow(p: &T2VaParams) -> Value {
                 "seed": p.seed,
                 "steps": p.steps,
                 "split_gpu": p.split_gpu,
+                "turbo_lora": p.turbo_lora,
                 "output_subfolder": null
             }
         },
@@ -241,6 +243,7 @@ pub struct Ref2VaParams {
     pub seed: u32,
     pub steps: u32,
     pub embed_frames: bool,
+    pub turbo_lora: bool,
     pub prefix: String,
 }
 
@@ -262,6 +265,7 @@ pub fn ref2va_workflow(p: &Ref2VaParams) -> Value {
                 "seed": p.seed,
                 "steps": p.steps,
                 "split_gpu": p.split_gpu,
+                "turbo_lora": p.turbo_lora,
                 "output_subfolder": null
             }
         },
@@ -282,6 +286,7 @@ pub struct Fl2VaParams {
     pub seed: u32,
     pub steps: u32,
     pub embed_frames: bool,
+    pub turbo_lora: bool,
     pub prefix: String,
 }
 
@@ -308,6 +313,7 @@ pub fn fl2va_workflow(p: &Fl2VaParams) -> Value {
             "seed": p.seed,
             "steps": p.steps,
             "split_gpu": p.split_gpu,
+            "turbo_lora": p.turbo_lora,
             "width": p.width,
             "output_subfolder": null
         }

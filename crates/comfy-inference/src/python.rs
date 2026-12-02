@@ -1252,6 +1252,12 @@ impl PythonBackend {
             // cards, every cross-card tensor routed through host memory (no P2P).
             args.push("--split-gpu".into());
         }
+        if let Some(ref lora) = params.lora_path {
+            if !lora.trim().is_empty() && std::path::Path::new(lora).exists() {
+                args.push("--lora".into());
+                args.push(lora.clone());
+            }
+        }
 
         let json = self.run_json_script("h3_generate.py", &args)?;
         let reported = json.get("output").and_then(|v| v.as_str()).map(PathBuf::from);

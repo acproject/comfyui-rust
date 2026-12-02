@@ -326,6 +326,15 @@ fn short_id(prompt_id: &str) -> String {
     prompt_id.chars().take(8).collect()
 }
 
+/// Current wall-clock time as unix milliseconds (UTC). Used to persist
+/// job start/end times that survive a restart (Instant does not serialize).
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct H3App {
     pub screen: Screen,
     pub server_url: String,
@@ -360,6 +369,9 @@ pub struct H3App {
     pub job_started_at: std::collections::HashMap<String, std::time::Instant>,
     /// prompt_id → the instant execution finished (success or error).
     pub job_completed_at: std::collections::HashMap<String, std::time::Instant>,
+    /// prompt_id → wall-clock start (unix ms), for persisting completed-job
+    /// start times across restarts (Instant is not serializable).
+    pub job_started_wall: std::collections::HashMap<String, u64>,
     /// Persisted task-log feed (newest last). Replaces the old in-memory
     /// 300-line ring buffer; survives restarts and supports per-line delete.
     pub log_store: crate::log_store::LogStore,
@@ -442,6 +454,12 @@ impl TextureCache {
         self.map.get(key).cloned()
     }
 
+    /// Drop a cached texture (e.g. when its asset is deleted).
+    pub fn remove(&mut self, key: &str) {
+        self.map.remove(key);
+        self.failed.remove(key);
+    }
+
     pub fn note_failure(&mut self, key: &str) {
         self.failed.insert(key.to_string());
     }
@@ -488,6 +506,7 @@ impl H3App {
             ws_node: std::collections::HashMap::new(),
             job_started_at: std::collections::HashMap::new(),
             job_completed_at: std::collections::HashMap::new(),
+            job_started_wall: std::collections::HashMap::new(),
             log_store: crate::log_store::LogStore::load(),
             selected_input_image: None,
             last_cutout: None,
@@ -756,8 +775,11 @@ impl H3App {
         let label_owned = label.to_string();
         let shot_id_owned = shot_id.clone();
         let lang = self.lang();
+        // Tag generated outputs with the active project so they can be filtered
+        // by project in the asset library.
+        let project_id = self.local.selected_project_id.clone();
         std::thread::spawn(move || {
-            let prompt_id = match client.submit_prompt(graph, "h3-studio") {
+            let prompt_id = match client.submit_prompt(graph, "h3-studio", project_id.as_deref()) {
                 Ok(resp) => {
                     let id = resp.get("prompt_id").and_then(|v| v.as_str()).unwrap_or("?").to_string();
                     Some(id)
@@ -849,6 +871,25 @@ impl H3App {
             let result = client.view_asset(&path_owned).unwrap_or_default();
             let _ = tx.send(AssetResult { key: key_owned, bytes: result });
         });
+    }
+
+    /// Delete an asset from the server. Removes it from the local `app.assets`
+    /// snapshot immediately (optimistic — the 1.5s poll re-syncs from the
+    /// server), drops its cached texture, and clears the selection if it was
+    /// the selected card.
+    pub fn delete_asset(&mut self, id: i64, key: &str) {
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let _ = client.delete_asset(id);
+        });
+        if let Some(arr) = self.assets.get_mut("assets").and_then(|v| v.as_array_mut()) {
+            arr.retain(|a| a.get("id").and_then(|x| x.as_i64()) != Some(id));
+        }
+        self.pending_inputs.remove(key);
+        self.textures.remove(key);
+        if self.ui.selected_asset.as_deref() == Some(key) {
+            self.ui.selected_asset = None;
+        }
     }
 
     /// Schedule a texture download for a generated output file.
@@ -987,6 +1028,7 @@ impl H3App {
             return;
         }
         let now = std::time::Instant::now();
+        let now_ms = unix_ms_now();
         for ev in events {
             match ev {
                 crate::ws::WsEvent::Connected => {
@@ -1011,6 +1053,10 @@ impl H3App {
                 }
                 crate::ws::WsEvent::ExecStart { prompt_id } => {
                     self.job_started_at.insert(prompt_id.clone(), now);
+                    self.job_started_wall.insert(prompt_id.clone(), now_ms);
+                    // A re-run clears any prior terminal record so the row
+                    // moves back to "running" instead of showing stale done.
+                    self.local.completed_jobs.remove(&prompt_id);
                     self.ws_progress.remove(&prompt_id);
                     self.mark_shot_running(&prompt_id);
                     self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_start", short_id(&prompt_id)));
@@ -1025,6 +1071,19 @@ impl H3App {
                     self.job_completed_at.insert(prompt_id.clone(), now);
                     let fname = first_output_filename(&output).unwrap_or_default();
                     self.mark_shot_done(&prompt_id, &fname);
+                    // Record the terminal outcome locally so the queue can
+                    // show it even if GET /history is slow/unavailable.
+                    self.local.completed_jobs.insert(
+                        prompt_id.clone(),
+                        crate::state::CompletedJob {
+                            status: "success".to_string(),
+                            output: if fname.is_empty() { None } else { Some(fname.clone()) },
+                            error: None,
+                            started_at: self.job_started_wall.get(&prompt_id).copied(),
+                            completed_at: now_ms,
+                        },
+                    );
+                    self.local.save();
                     // Backfill the workflow preview slot with the real output
                     // filename. This path does NOT depend on filename-prefix
                     // classification, so the preview always matches what the
@@ -1043,6 +1102,17 @@ impl H3App {
                 crate::ws::WsEvent::ExecError { prompt_id, error } => {
                     self.job_completed_at.insert(prompt_id.clone(), now);
                     self.mark_shot_failed(&prompt_id);
+                    self.local.completed_jobs.insert(
+                        prompt_id.clone(),
+                        crate::state::CompletedJob {
+                            status: "error".to_string(),
+                            output: None,
+                            error: Some(error.clone()),
+                            started_at: self.job_started_wall.get(&prompt_id).copied(),
+                            completed_at: now_ms,
+                        },
+                    );
+                    self.local.save();
                     self.push_log(Some(prompt_id.as_str()), format!("[{}] execution_error · {}", short_id(&prompt_id), error));
                 }
             }
@@ -1192,14 +1262,26 @@ impl H3App {
                 }
             }
         }
-        self.history_recent
+        let mut counted: std::collections::HashSet<String> = self
+            .history_recent
             .as_object()
             .map(|m| {
                 m.iter()
                     .filter(|(pid, e)| !active.contains(pid.as_str()) && terminal(e.get("status")))
-                    .count()
+                    .map(|(pid, _)| pid.clone())
+                    .collect()
             })
-            .unwrap_or(0)
+            .unwrap_or_default();
+        // Also count terminal jobs recorded locally from WebSocket events (so
+        // the count stays correct even when GET /history is unavailable),
+        // deduplicated against history and excluding active jobs. (Dismissed
+        // jobs are already removed from this map by dismiss_job.)
+        for pid in self.local.completed_jobs.keys() {
+            if !active.contains(pid) {
+                counted.insert(pid.clone());
+            }
+        }
+        counted.len()
     }
 
     /// Poll server + local telemetry ~every 1.5s.
@@ -1291,7 +1373,13 @@ impl H3App {
         // this the frame stays at egui's faint default and input fields look
         // borderless. Themed to match: border at rest, indigo on hover/focus.
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, color::border());
-        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, color::border());
+        // Foreground strokes (checkbox checkmark, slider value line, combo arrow,
+        // …) are drawn on top of `bg_fill` (= card, #282D34). `border` (#343A43)
+        // is nearly the same dark shade, which makes a checked checkbox's tick
+        // invisible at rest — the user clicks, the state flips, but no tick
+        // shows until hover/press (indigo). Use the light text color so the
+        // tick is legible against the dark card.
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, color::text());
         style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
         style.visuals.widgets.hovered.bg_fill = color::card();
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, color::indigo());
