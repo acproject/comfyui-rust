@@ -271,6 +271,7 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Split GPU (3×V100)" => "GPU 拆分 (3×V100)",
             "Turbo LoRA" => "Turbo LoRA（4步加速）",
             "Turbo LoRA hint" => "已开启 turbo LoRA，建议把步数设为 4 以获得最大提速",
+            "VRAM: {} frames @ {}×{} exceeds the GPU budget; generation will cap to {} frames. Lower duration or resolution for a longer clip." => "显存：{} 帧在 {}×{} 下超出 GPU 安全预算，生成时会自动降到 {} 帧；想生成更长视频请降低时长或分辨率。",
             "MODEL" => "模型",
             "Pipeline" => "管线",
             "Model" => "模型",

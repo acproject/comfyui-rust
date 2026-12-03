@@ -141,7 +141,7 @@ impl Default for StudioParams {
             seed: 42,
             embed_frames: true,
             split_gpu: true,
-            turbo_lora: true,
+            turbo_lora: false,
         }
     }
 }
@@ -169,6 +169,31 @@ pub fn snap_frames(sec: f32, fps: u32) -> u32 {
     let rem = raw.rem_euclid(17);
     let add = (5 - rem).rem_euclid(17);
     (raw + add).clamp(123, 362) as u32
+}
+
+/// Largest frame count that fits the GPU0 VRAM budget for a given resolution,
+/// snapped DOWN to H3's 17k+5 grid. Mirrors the empirical model in
+/// `h3_generate.py::enforce_memory_safe_frames`, fit to two measured points on
+/// the 3x V100 32GB box: 121f @ 1344x768 -> 25.2 GiB (safe), 226f -> ~31.9 GiB
+/// (OOM). This is an advisory UI hint; the backend enforces the real cap.
+fn vram_safe_frames(width: u32, height: u32) -> u32 {
+    let (anchor_w, anchor_h) = (1344.0_f64, 768.0_f64);
+    let (f_safe, peak_safe) = (121.0_f64, 25.2_f64);
+    let (f_oom, peak_oom) = (226.0_f64, 31.9_f64);
+    let anchor_pixels = anchor_w * anchor_h;
+    let coeff = (peak_oom - peak_safe) / (anchor_pixels * (f_oom - f_safe));
+    let base = peak_safe - coeff * anchor_pixels * f_safe;
+    let total_gib = 31.73_f64; // Tesla V100 32GB
+    let budget_frac = 0.86_f64;
+    let budget_gib = (total_gib * budget_frac).max(peak_safe);
+    if budget_gib <= base {
+        return 123;
+    }
+    let max_f = (budget_gib - base) / (coeff * width as f64 * height as f64);
+    let safe = max_f.floor() as i64;
+    let k = ((safe - 5) / 17).max(0);
+    let aligned = 17 * k + 5;
+    aligned.max(123) as u32
 }
 
 /// Non-cryptographic PRNG for the "randomize seed" button (no `rand` dep).
@@ -462,6 +487,23 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
         );
     });
     ui.add_space(5.0);
+
+    // VRAM budget warning: if the requested frames exceed the GPU0 safe
+    // envelope for this resolution, the backend will cap them (see
+    // h3_generate.py). Tell the user up front so a shorter clip isn't a
+    // surprise.
+    let cap = vram_safe_frames(p.width, p.height);
+    if p.num_frames() > cap {
+        ui.colored_label(
+            color::amber(),
+            egui::RichText::new(crate::i18n::tf(
+                lang,
+                "VRAM: {} frames @ {}×{} exceeds the GPU budget; generation will cap to {} frames. Lower duration or resolution for a longer clip.",
+                &[&p.num_frames(), &p.width, &p.height, &cap],
+            ))
+            .size(9.0),
+        );
+    }
 
     // FPS + sampling steps.
     ui.horizontal(|ui| {
