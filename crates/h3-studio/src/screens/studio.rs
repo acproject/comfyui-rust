@@ -77,6 +77,38 @@ impl StudioMode {
     }
 }
 
+/// Which FL2VA frame slot an image selection targets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fl2VaSlot {
+    First,
+    Last,
+}
+
+impl Fl2VaSlot {
+    /// Texture-cache / pending key shared by the left-panel well and the center
+    /// preview overlay for this slot.
+    fn well_key(self) -> &'static str {
+        match self {
+            Fl2VaSlot::First => "studio_fl2va_first",
+            Fl2VaSlot::Last => "studio_fl2va_last",
+        }
+    }
+    /// Caption label shown above the well.
+    fn label_key(self) -> &'static str {
+        match self {
+            Fl2VaSlot::First => "FIRST FRAME",
+            Fl2VaSlot::Last => "LAST FRAME",
+        }
+    }
+    /// Lowercase slot name for toast messages.
+    fn name_key(self) -> &'static str {
+        match self {
+            Fl2VaSlot::First => "first frame",
+            Fl2VaSlot::Last => "last frame",
+        }
+    }
+}
+
 /// Editable generation parameters for the Studio screen. Every field maps to a
 /// real `MiniMaxH3Pipeline` input, so the controls are never decorative — what
 /// you tweak is exactly what gets submitted to the server.
@@ -109,7 +141,7 @@ impl Default for StudioParams {
             seed: 42,
             embed_frames: true,
             split_gpu: true,
-            turbo_lora: false,
+            turbo_lora: true,
         }
     }
 }
@@ -213,9 +245,6 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
         } else if widgets::outline_button(ui, tr(lang, "Ref2VA · multimodal refs"), bw, 30.0) {
             app.studio_mode = StudioMode::Ref2VA;
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.colored_label(color::text3(), tr(lang, "switch: ⌘↵"));
-        });
     });
     ui.add_space(10.0);
 
@@ -304,8 +333,8 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 }
                 StudioMode::Fl2VA => {
                     // First-frame thumb → dashed arrow → last-frame thumb across the top.
-                    let first = app.input_images.get(0).cloned();
-                    let last = app.input_images.get(1).cloned().or_else(|| first.clone());
+                    let first = fl2va_slot_image(app, Fl2VaSlot::First);
+                    let last = fl2va_slot_image(app, Fl2VaSlot::Last).or_else(|| first.clone());
                     let (tw, th) = (84.0f32, 52.0f32);
                     let top = well.top() + 14.0;
                     let first_rect = Rect::from_min_size(Pos2::new(well.left() + 14.0, top), egui::vec2(tw, th));
@@ -361,15 +390,14 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 // reference JSON prompt is multi-paragraph with a timeline). ──
                 ui.colored_label(mode.accent(), egui::RichText::new(tr(lang, "PROMPT")).size(10.5).strong());
                 ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::multiline(&mut app.studio_prompt)
-                        .desired_rows(9)
+                let _ = widgets::scroll_multiline(ui, &mut app.studio_prompt, 9, |te| {
+                    te.desired_rows(9)
                         .margin(egui::Margin::same(0))
                         .font(egui::TextStyle::Body)
                         .text_color(color::text())
                         .background_color(color::well())
-                        .hint_text(tr(lang, mode.prompt_hint())),
-                );
+                        .hint_text(tr(lang, mode.prompt_hint()))
+                });
                 ui.add_space(2.0);
                 ui.colored_label(color::text3(), egui::RichText::new(tf(lang, "Mode  {}", &[&tr(lang, mode.prompt_label())])).size(10.0));
                 ui.add_space(10.0);
@@ -520,9 +548,16 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
             crate::workflows::t2va_workflow(&p)
         }
         StudioMode::Fl2VA => {
+            // Use the frames the user picked in the INPUTS panel; fall back to
+            // the first server-listed input images, then to the bundled default.
+            let default_img = "OK_033_00000.png";
+            let first = fl2va_slot_image(app, Fl2VaSlot::First).unwrap_or_else(|| default_img.into());
+            let last = fl2va_slot_image(app, Fl2VaSlot::Last)
+                .or_else(|| fl2va_slot_image(app, Fl2VaSlot::First))
+                .unwrap_or_else(|| default_img.into());
             let p = crate::workflows::Fl2VaParams {
-                first_frame: image.clone(),
-                last_frame: image.clone(),
+                first_frame: first,
+                last_frame: last,
                 prompt, split_gpu, fps, height, width, num_frames, seed, steps, embed_frames,
                 turbo_lora,
                 prefix: "h3_fl2va".into(),
@@ -658,41 +693,500 @@ fn draw_t2v_inputs(ui: &mut egui::Ui, _app: &mut H3App, lang: crate::i18n::Lang,
     }
 }
 
-/// FL2VA left panel — two side-by-side frame wells (first / last) with a
-/// dashed arrow in between, reading as "interpolate A → B".
+/// Truncate `s` to at most `max` visible characters, appending an ellipsis.
+fn truncate_str(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// A small square close button whose "×" is drawn with egui shapes. The bundled
+/// font lacks the ✕ glyph, so a text label renders as tofu ("?"); drawing it
+/// directly avoids that entirely and matches the app's line-art icon style.
+fn close_button(ui: &mut egui::Ui, size: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let hov = resp.hovered();
+    ui.painter().rect_filled(rect, 6.0, if hov { color::card() } else { color::well() });
+    ui.painter().rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(
+            if hov { 1.4 } else { 1.0 },
+            if hov { color::amber() } else { color::border() },
+        ),
+        StrokeKind::Middle,
+    );
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let h = 5.0;
+    let s = Stroke::new(1.6, color::text());
+    ui.painter()
+        .line_segment([egui::pos2(cx - h, cy - h), egui::pos2(cx + h, cy + h)], s);
+    ui.painter()
+        .line_segment([egui::pos2(cx - h, cy + h), egui::pos2(cx + h, cy - h)], s);
+    resp.clicked()
+}
+
+/// A small pagination arrow button. Dimmed and click-through when `enabled` is
+/// false (used for the asset-picker's prev / next page controls).
+fn pager_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 24.0), egui::Sense::click());
+    let hov = enabled && resp.hovered();
+    ui.painter().rect_filled(rect, 6.0, if hov { color::card() } else { color::well() });
+    ui.painter().rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(
+            if hov { 1.4 } else { 1.0 },
+            if hov { color::amber() } else { color::border() },
+        ),
+        StrokeKind::Middle,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.0, FontFamily::Proportional),
+        if enabled { color::text() } else { color::text3() },
+    );
+    enabled && resp.clicked()
+}
+
+/// Resolve the image currently assigned to an FL2VA slot: the user's explicit
+/// pick wins; otherwise fall back to the server-listed input-folder images so
+/// the panel keeps working before the user picks anything.
+fn fl2va_slot_image(app: &H3App, slot: Fl2VaSlot) -> Option<String> {
+    let sel = match slot {
+        Fl2VaSlot::First => app.studio_fl2va_first.clone(),
+        Fl2VaSlot::Last => app.studio_fl2va_last.clone(),
+    };
+    if sel.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+        return sel;
+    }
+    let idx = match slot {
+        Fl2VaSlot::First => 0,
+        Fl2VaSlot::Last => 1,
+    };
+    app.input_images.get(idx).cloned()
+}
+
+/// Assign an image name to a slot and drop the well's cached texture so the new
+/// image reloads on the next paint.
+fn set_fl2va_slot(app: &mut H3App, slot: Fl2VaSlot, filename: String) {
+    let key = slot.well_key();
+    match slot {
+        Fl2VaSlot::First => app.studio_fl2va_first = Some(filename),
+        Fl2VaSlot::Last => app.studio_fl2va_last = Some(filename),
+    }
+    app.pending_inputs.remove(key);
+    app.textures.remove(key);
+}
+
+/// Clear a slot back to its server-listed fallback.
+fn clear_fl2va_slot(app: &mut H3App, slot: Fl2VaSlot) {
+    let key = slot.well_key();
+    match slot {
+        Fl2VaSlot::First => app.studio_fl2va_first = None,
+        Fl2VaSlot::Last => app.studio_fl2va_last = None,
+    }
+    app.pending_inputs.remove(key);
+    app.textures.remove(key);
+}
+
+/// Open a native file picker, upload the chosen image into the server's input
+/// folder, and assign it to the slot. Mirrors the image-workflow `input_picker`.
+fn pick_local_file(app: &mut H3App, slot: Fl2VaSlot, lang: crate::i18n::Lang) {
+    use crate::i18n::tf;
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("images", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+    {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.png")
+            .to_string();
+        if let Ok(bytes) = std::fs::read(&path) {
+            let client = app.client.clone();
+            let fname = filename.clone();
+            std::thread::spawn(move || {
+                let _ = client.upload_input_image(bytes, &fname);
+            });
+            set_fl2va_slot(app, slot, filename.clone());
+            // Force an immediate input-folder refresh so the new file is listed.
+            app.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(999);
+            app.set_toast(tf(lang, "Uploading {} · input folder", &[&filename]));
+        }
+    }
+}
+
+/// Apply a resource-library asset to an FL2VA slot. Input-folder assets are
+/// referenced directly (strip the `input/` prefix); assets stored elsewhere
+/// (e.g. generated outputs) are copied into the input folder so `LoadImage`
+/// can load them by bare filename.
+fn apply_picked_asset(app: &mut H3App, slot: Fl2VaSlot, rel_path: &str, lang: crate::i18n::Lang) {
+    use crate::i18n::{tf, tr};
+    let (image_name, need_copy) = if let Some(stripped) = rel_path.strip_prefix("input/") {
+        (stripped.to_string(), false)
+    } else {
+        let name = rel_path.rsplit('/').next().unwrap_or("asset.png");
+        (name.to_string(), true)
+    };
+    if need_copy {
+        let client = app.client.clone();
+        let rel = rel_path.to_string();
+        let name = image_name.clone();
+        std::thread::spawn(move || {
+            if let Ok(bytes) = client.view_asset(&rel) {
+                if !bytes.is_empty() {
+                    let _ = client.upload_input_image(bytes, &name);
+                }
+            }
+        });
+    }
+    set_fl2va_slot(app, slot, image_name.clone());
+    app.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(999);
+    let slot_label = tr(lang, slot.name_key()).to_string();
+    app.set_toast(tf(lang, "Set {} · {}", &[&slot_label, &image_name]));
+}
+
+/// Open the asset-library picker targeting `slot`, resetting to the first page.
+fn open_asset_picker(app: &mut H3App, slot: Fl2VaSlot) {
+    app.studio_asset_picker = Some(slot);
+    app.studio_asset_picker_page = 0;
+}
+
+/// FL2VA left panel — two side-by-side frame wells (first / last). Each well is
+/// clickable to pick from the asset library, and exposes two buttons: upload a
+/// local file, or choose an image from the resource library.
 fn draw_fl2va_inputs(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang, accent: Color32) {
     use crate::i18n::tr;
-    // Clone out of app first so the mutable borrow of app (for paint_thumb)
-    // doesn't conflict with the input_images borrow.
-    let first = app.input_images.get(0).cloned();
-    let last = app.input_images.get(1).cloned().or_else(|| first.clone());
+    let first = fl2va_slot_image(app, Fl2VaSlot::First);
+    let last = fl2va_slot_image(app, Fl2VaSlot::Last).or_else(|| first.clone());
     let avail = ui.available_width();
     let gap = 10.0;
     let tw = (avail - gap) / 2.0;
     let th = 96.0;
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(tw);
-            ui.colored_label(accent, egui::RichText::new(tr(lang, "FIRST FRAME")).size(8.5).strong());
-            ui.add_space(4.0);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::hover());
-            paint_thumb(ui, app, "studio_fl2va_first", first.as_deref(), r, accent);
-            ui.add_space(3.0);
-            ui.colored_label(color::text3(), egui::RichText::new(first.as_deref().unwrap_or("—")).monospace().size(8.5));
-        });
+        draw_frame_slot(ui, app, lang, Fl2VaSlot::First, first.as_deref(), tw, th, accent);
         ui.add_space(gap);
-        ui.vertical(|ui| {
-            ui.set_width(tw);
-            ui.colored_label(accent, egui::RichText::new(tr(lang, "LAST FRAME")).size(8.5).strong());
-            ui.add_space(4.0);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::hover());
-            paint_thumb(ui, app, "studio_fl2va_last", last.as_deref(), r, accent);
-            ui.add_space(3.0);
-            ui.colored_label(color::text3(), egui::RichText::new(last.as_deref().unwrap_or("—")).monospace().size(8.5));
-        });
+        draw_frame_slot(ui, app, lang, Fl2VaSlot::Last, last.as_deref(), tw, th, accent);
     });
     ui.add_space(8.0);
-    ui.colored_label(color::text3(), egui::RichText::new(tr(lang, "Interpolates from first frame to last frame")).size(9.5));
+    ui.colored_label(
+        color::text3(),
+        egui::RichText::new(tr(lang, "Interpolates from first frame to last frame")).size(9.5),
+    );
+}
+
+/// One FL2VA frame column: label, clickable thumbnail well, filename caption,
+/// and the two selection buttons (local upload / asset library) plus a clear
+/// affordance when a frame is set.
+fn draw_frame_slot(
+    ui: &mut egui::Ui,
+    app: &mut H3App,
+    lang: crate::i18n::Lang,
+    slot: Fl2VaSlot,
+    filename: Option<&str>,
+    tw: f32,
+    th: f32,
+    accent: Color32,
+) {
+    use crate::i18n::tr;
+    let key = slot.well_key();
+    let is_set = filename.map(|s| !s.is_empty()).unwrap_or(false);
+    ui.vertical(|ui| {
+        ui.set_width(tw);
+        ui.colored_label(
+            accent,
+            egui::RichText::new(tr(lang, slot.label_key())).size(8.5).strong(),
+        );
+        ui.add_space(4.0);
+        // Clickable well — opens the asset-library picker for this slot.
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::click());
+        paint_thumb(ui, app, key, filename, r, accent);
+        // Empty-state / hover hint drawn on top of the well.
+        if !is_set || resp.hovered() {
+            let pill = egui::Rect::from_center_size(
+                egui::pos2(r.center().x, r.bottom() - 14.0),
+                egui::vec2(tw.min(96.0), 18.0),
+            );
+            ui.painter().rect_filled(
+                pill,
+                9.0,
+                Color32::from_rgba_premultiplied(0x0B, 0x12, 0x19, 200),
+            );
+            ui.painter().rect_stroke(pill, 9.0, Stroke::new(1.0, accent), StrokeKind::Middle);
+            ui.painter().text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                tr(lang, "Click to pick"),
+                FontId::new(8.5, FontFamily::Proportional),
+                accent,
+            );
+        }
+        if resp.clicked() {
+            open_asset_picker(app, slot);
+        }
+        ui.add_space(3.0);
+        // Filename caption (truncated to the column width).
+        ui.colored_label(
+            color::text3(),
+            egui::RichText::new(truncate_str(filename.unwrap_or("—"), 22))
+                .monospace()
+                .size(8.5),
+        );
+        ui.add_space(4.0);
+        // Two selection buttons share the column width.
+        let bw = (tw - 4.0) / 2.0;
+        ui.horizontal(|ui| {
+            if widgets::outline_button(ui, tr(lang, "Upload"), bw, 22.0) {
+                pick_local_file(app, slot, lang);
+            }
+            ui.add_space(4.0);
+            if widgets::outline_button(ui, tr(lang, "Library"), bw, 22.0) {
+                open_asset_picker(app, slot);
+            }
+        });
+        if is_set {
+            ui.add_space(2.0);
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(tr(lang, "Clear")).size(8.5))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                clear_fl2va_slot(app, slot);
+            }
+        }
+    });
+}
+
+/// Asset-library picker modal — lists every image asset and lets the user click
+/// one to assign it to the FL2VA slot stored in `app.studio_asset_picker`.
+pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
+    use crate::i18n::tr;
+    let Some(slot) = app.studio_asset_picker else {
+        return;
+    };
+    let lang = app.lang();
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.studio_asset_picker = None;
+        return;
+    }
+
+    // Collect image assets up front (clone out of app.assets so we can borrow
+    // app mutably inside the window closure for thumbnail requests).
+    struct AssetCard {
+        key: String,
+        name: String,
+        rel_path: String,
+    }
+    let mut cards: Vec<AssetCard> = Vec::new();
+    if let Some(arr) = app.assets.get("assets").and_then(|v| v.as_array()) {
+        for a in arr {
+            let at = a.get("asset_type").and_then(|t| t.as_str()).unwrap_or("image");
+            if at != "image" {
+                continue;
+            }
+            let rel = a
+                .get("relative_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if rel.is_empty() {
+                continue;
+            }
+            let id = a.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            cards.push(AssetCard {
+                key: format!("asset-{}", id),
+                name: a
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("asset")
+                    .to_string(),
+                rel_path: rel,
+            });
+        }
+    }
+
+    let screen = ctx.screen_rect();
+    let win_w = 640.0f32.min(screen.width() - 40.0);
+    let win_h = 460.0f32.min(screen.height() - 40.0);
+    let win_pos = egui::pos2(
+        ((screen.width() - win_w) / 2.0).max(0.0),
+        ((screen.height() - win_h) / 2.0).max(0.0),
+    );
+
+    let title = match slot {
+        Fl2VaSlot::First => tr(lang, "Select first frame"),
+        Fl2VaSlot::Last => tr(lang, "Select last frame"),
+    };
+    let mut picked: Option<String> = None;
+    let mut close = false;
+
+    egui::Window::new("__fl2va_asset_picker__")
+        .id(egui::Id::new("fl2va-asset-picker"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_pos(win_pos)
+        .fixed_size(egui::vec2(win_w, win_h))
+        .frame(Frame::none().fill(color::bg()).inner_margin(16.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    color::text(),
+                    egui::RichText::new(title).size(15.0).strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if close_button(ui, 26.0) {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.colored_label(
+                color::text3(),
+                tr(lang, "Choose an image from the resource library"),
+            );
+            ui.add_space(10.0);
+
+            if cards.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.0);
+                    ui.colored_label(color::text2(), tr(lang, "No images in the library yet"));
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        color::text3(),
+                        tr(lang, "Upload images on the Assets screen first"),
+                    );
+                });
+            } else {
+                // ── Pagination: only the current page is rendered and only its
+                // thumbnails are requested, so a large library can't freeze the UI.
+                const PAGE_SIZE: usize = 24;
+                let total = cards.len();
+                let total_pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+                if app.studio_asset_picker_page >= total_pages {
+                    app.studio_asset_picker_page = 0;
+                }
+                let page = app.studio_asset_picker_page;
+                let start = page * PAGE_SIZE;
+                let end = (start + PAGE_SIZE).min(total);
+                let page_cards = &cards[start..end];
+                // Request thumbnails only for cards on the current page.
+                for c in page_cards {
+                    if app.textures.peek(&c.key).is_none() && !app.pending_inputs.contains(&c.key) {
+                        app.request_asset_bytes(&c.key, &c.rel_path);
+                    }
+                }
+                let grid_h = win_h - 150.0;
+                egui::ScrollArea::vertical()
+                    .max_height(grid_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let cols = 4usize;
+                        let card_w =
+                            (ui.available_width() - (cols - 1) as f32 * 10.0) / cols as f32;
+                        let card_h = 130.0;
+                        for row in page_cards.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                for (i, c) in row.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(10.0);
+                                    }
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(card_w, card_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let hov = resp.hovered();
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        8.0,
+                                        if hov { color::card() } else { color::well() },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        8.0,
+                                        Stroke::new(
+                                            if hov { 1.4 } else { 1.0 },
+                                            if hov { color::amber() } else { color::border() },
+                                        ),
+                                        StrokeKind::Middle,
+                                    );
+                                    let thumb = Rect::from_min_size(
+                                        Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+                                        egui::vec2(rect.width() - 12.0, rect.height() - 30.0),
+                                    );
+                                    if let Some(tex) = app.textures.peek(&c.key) {
+                                        ui.painter().rect_filled(thumb, 6.0, color::thumb());
+                                        ui.painter().image(
+                                            tex.id(),
+                                            thumb,
+                                            Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        crate::placeholder::silhouette(ui, thumb, color::amber());
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 8.0, rect.bottom() - 10.0),
+                                        Align2::LEFT_CENTER,
+                                        truncate_str(&c.name, 20),
+                                        FontId::new(9.0, FontFamily::Proportional),
+                                        color::text(),
+                                    );
+                                    if resp.clicked() {
+                                        picked = Some(c.rel_path.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                    });
+
+                // Footer: item count + prev / next page controls.
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        color::text3(),
+                        egui::RichText::new(format!("{} {}", total, tr(lang, "images"))).size(9.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pager_button(ui, ">", page + 1 < total_pages) {
+                            app.studio_asset_picker_page += 1;
+                        }
+                        ui.add_space(8.0);
+                        ui.colored_label(
+                            color::text2(),
+                            egui::RichText::new(format!("{} / {}", page + 1, total_pages))
+                                .size(10.0)
+                                .strong(),
+                        );
+                        ui.add_space(8.0);
+                        if pager_button(ui, "<", page > 0) {
+                            app.studio_asset_picker_page -= 1;
+                        }
+                    });
+                });
+            }
+        });
+
+    if close {
+        app.studio_asset_picker = None;
+    }
+    if let Some(rel) = picked {
+        apply_picked_asset(app, slot, &rel, lang);
+        app.studio_asset_picker = None;
+    }
 }
 
 /// Ref2VA left panel — 2×2 grid of reference-image wells; empty slots show a

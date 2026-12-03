@@ -398,6 +398,19 @@ pub struct H3App {
     pub studio_mode: crate::screens::studio::StudioMode,
     pub studio_prompt: String,
     pub studio_params: crate::screens::studio::StudioParams,
+    /// FL2VA first-frame image selection — a name resolvable under the server's
+    /// input folder (e.g. "frame_a.png" or "images/frame_a.png"). `None` falls
+    /// back to the first server-listed input image.
+    pub studio_fl2va_first: Option<String>,
+    /// FL2VA last-frame image selection. `None` falls back to the second
+    /// server-listed input image, then to the first frame.
+    pub studio_fl2va_last: Option<String>,
+    /// When set, the asset-library picker modal is open and a picked image is
+    /// assigned to this FL2VA slot (first or last frame).
+    pub studio_asset_picker: Option<crate::screens::studio::Fl2VaSlot>,
+    /// Current page inside the asset-library picker (0-based). Reset to 0 when
+    /// the picker opens; only the current page's thumbnails are requested/rendered.
+    pub studio_asset_picker_page: usize,
     pub cine_prompt: String,
     pub t2i_prompt: String,
     /// New-character modal (Characters screen) — open flag + input buffers.
@@ -523,6 +536,10 @@ impl H3App {
             studio_mode: crate::screens::studio::StudioMode::default(),
             studio_prompt: String::new(),
             studio_params: crate::screens::studio::StudioParams::default(),
+            studio_fl2va_first: None,
+            studio_fl2va_last: None,
+            studio_asset_picker: None,
+            studio_asset_picker_page: 0,
             cine_prompt: String::new(),
             t2i_prompt: String::new(),
             show_new_character: false,
@@ -1911,6 +1928,10 @@ impl eframe::App for H3App {
 
         // New-character dialog (Characters screen top-right button).
         self.draw_new_character_modal(ctx);
+
+        // FL2VA frame picker — choose the first / last frame from the asset
+        // library (opened from the Studio screen's input wells).
+        crate::screens::studio::draw_asset_picker(self, ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

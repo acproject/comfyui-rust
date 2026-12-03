@@ -201,3 +201,32 @@ pub fn key_val(ui: &mut egui::Ui, label: &str, value: &str) {
         });
     });
 }
+
+/// Multiline text editor capped at `max_rows` lines tall, with a vertical
+/// scrollbar. Long prompts scroll inside the box instead of stretching the
+/// surrounding layout (the original cause of the whole screen growing when a
+/// multi-paragraph prompt was pasted). The height cap is derived from the
+/// actual Body row height so it tracks font changes; style the editor via
+/// `build` (hint text, colors, margins, etc.).
+pub fn scroll_multiline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    max_rows: usize,
+    build: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
+) -> egui::Response {
+    let row_h = ui
+        .fonts(|f| f.row_height(&egui::TextStyle::Body.resolve(ui.style())))
+        .max(1.0);
+    // Cap a little above `max_rows` of text so exactly that many lines fit
+    // without triggering an early scrollbar (covers TextEdit's inner padding).
+    let max_height = row_h * max_rows as f32 + 20.0;
+    egui::ScrollArea::vertical()
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(build(
+                egui::TextEdit::multiline(text).desired_width(f32::INFINITY),
+            ))
+        })
+        .inner
+}

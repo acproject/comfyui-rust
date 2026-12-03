@@ -43,15 +43,14 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add_space(14.0);
                 ui.colored_label(color::text2(), egui::RichText::new(tr(lang, "PROMPT")).size(9.5).strong());
                 ui.add_space(4.0);
-                let _ = ui.add(
-                    egui::TextEdit::multiline(&mut app.t2i_prompt)
-                        .desired_rows(5)
+                let _ = widgets::scroll_multiline(ui, &mut app.t2i_prompt, 5, |te| {
+                    te.desired_rows(5)
                         .margin(egui::Margin::same(6))
                         .font(egui::TextStyle::Body)
                         .text_color(color::text())
                         .background_color(color::well())
-                        .hint_text(tr(lang, "Enter text-to-image prompt…")),
-                );
+                        .hint_text(tr(lang, "Enter text-to-image prompt…"))
+                });
 
                 ui.add_space(10.0);
                 ui.colored_label(color::text2(), egui::RichText::new(tr(lang, "PARAMETERS")).size(9.5).strong());

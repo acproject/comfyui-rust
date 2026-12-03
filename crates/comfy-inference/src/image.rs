@@ -94,15 +94,19 @@ impl SdImage {
         decode_png(bytes)
     }
 
-    /// Decode a PNG or JPEG image by sniffing the magic bytes. Use this for
-    /// arbitrary user-supplied image files (e.g. UI uploads), which may be
-    /// either format regardless of extension.
+    /// Decode a PNG, JPEG or WebP image by sniffing the magic bytes. Use this for
+    /// arbitrary user-supplied image files (e.g. UI uploads), which may be any of
+    /// these formats regardless of the extension (a `.png` upload is often WebP).
     pub fn from_image_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
+        // JPEG magic (FF D8 FF).
         if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-            decode_jpeg(bytes)
-        } else {
-            decode_png(bytes)
+            return decode_jpeg(bytes);
         }
+        // WebP: "RIFF" .... "WEBP" at offset 8.
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return decode_webp(bytes);
+        }
+        decode_png(bytes)
     }
 
     pub fn to_base64_png(&self) -> Result<String, ImageError> {
@@ -1211,6 +1215,8 @@ pub enum ImageError {
     PngDecodeError(String),
     #[error("JPEG decode error: {0}")]
     JpegDecodeError(String),
+    #[error("WebP decode error: {0}")]
+    WebpDecodeError(String),
     #[error("Base64 error: {0}")]
     Base64Error(String),
 }
@@ -1259,6 +1265,14 @@ fn decode_jpeg(bytes: &[u8]) -> Result<SdImage, ImageError> {
         .dimensions()
         .ok_or_else(|| ImageError::JpegDecodeError("missing dimensions".to_string()))?;
     SdImage::from_raw(width as u32, height as u32, 3, data)
+}
+
+fn decode_webp(bytes: &[u8]) -> Result<SdImage, ImageError> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .map_err(|e| ImageError::WebpDecodeError(e.to_string()))?;
+    let rgba = img.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    SdImage::from_raw(width, height, 4, rgba.into_raw())
 }
 
 fn decode_png(bytes: &[u8]) -> Result<SdImage, ImageError> {
@@ -1368,6 +1382,20 @@ mod image_bytes_tests {
         let png = img.to_png_bytes().unwrap();
         let decoded = SdImage::from_image_bytes(&png).unwrap();
         assert_eq!((decoded.width, decoded.height, decoded.channel), (2, 2, 3));
+    }
+
+    #[test]
+    fn decodes_webp_by_magic_bytes() {
+        // Lossless WebP fixture (tests/fixtures/tiny.webp, 4x3 RGBA). Uploads
+        // are often WebP despite a `.png` extension; sniffing RIFF/WEBP routes
+        // them here instead of the PNG decoder (which raised "Invalid PNG
+        // signature").
+        let bytes = include_bytes!("../tests/fixtures/tiny.webp");
+        let img = SdImage::from_image_bytes(bytes)
+            .unwrap_or_else(|e| panic!("WebP decode failed: {e}"));
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.channel, 4);
+        assert_eq!(img.data.len(), 4 * 3 * 4);
     }
 
     #[test]

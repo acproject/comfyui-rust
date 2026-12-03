@@ -1038,6 +1038,7 @@ dependencies = [
  "cmake",
  "comfy-core",
  "gif 0.13.3",
+ "image",
  "png 0.17.16",
  "reqwest",
  "serde",
