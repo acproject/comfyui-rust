@@ -40,7 +40,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add_space(14.0);
                 ui.colored_label(color::text2(), egui::RichText::new(tr(lang, "PROMPT")).size(9.5).strong());
                 ui.add_space(4.0);
-                let _ = widgets::scroll_multiline(ui, &mut app.cine_prompt, 4, |te| {
+                let _ = widgets::scroll_multiline(ui, "cine_prompt_scroll", &mut app.cine_prompt, 4, |te| {
                     te.desired_rows(4)
                         .margin(egui::Margin::same(6))
                         .font(egui::TextStyle::Body)

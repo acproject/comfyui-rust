@@ -1286,6 +1286,12 @@ impl FlashAttnBackend {
 
     /// 提交 Ref2VA 任务并等待结果，返回 SdVideo
     fn do_ref2va(&self, params: &H3Params) -> InferenceResult<SdVideo> {
+        if !params.reference_video_paths.is_empty() || !params.reference_audio_paths.is_empty() {
+            return Err(InferenceError::BackendNotAvailable(
+                "Video/audio references require the Python H3 fallback; enable inference.python_fallback"
+                    .to_string(),
+            ));
+        }
         self.ensure_model_loaded(params.model_path.as_deref())?;
 
         let ref_images_b64: InferenceResult<Vec<String>> = params.reference_images.iter()

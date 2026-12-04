@@ -38,7 +38,9 @@ pub(crate) fn build_shot_graph(app: &H3App, shot: &crate::state::Shot) -> serde_
     let steps = if turbo_lora { 4 } else { 20 };
     match shot.mode.as_str() {
         "Ref2VA" => ref2va_workflow(&Ref2VaParams {
-            reference_image: first_frame.clone(),
+            reference_images: vec![first_frame.clone()],
+            reference_videos: Vec::new(),
+            reference_audios: Vec::new(),
             prompt,
             split_gpu: true,
             fps,

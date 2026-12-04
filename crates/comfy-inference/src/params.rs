@@ -1010,9 +1010,14 @@ pub struct H3Params {
     pub reference_images: Vec<crate::image::SdImage>,
     /// 末尾关键帧（I2VA fl2va 首尾帧模式；为 None 时仅用首帧）
     pub last_frame: Option<crate::image::SdImage>,
-    /// 参考视频（Ref2VA/MR2VA）
+    /// 参考视频（Ref2VA/MR2VA）。Python 兜底直接读取原始文件路径，
+    /// 避免为参考素材解码整段视频。
+    pub reference_video_paths: Vec<String>,
+    /// 参考音频（Ref2VA/MR2VA），同样保留原始输入路径。
+    pub reference_audio_paths: Vec<String>,
+    /// 参考视频（旧接口，单段；新代码用 reference_video_paths）
     pub reference_video: Option<crate::image::SdVideo>,
-    /// 音频引导（可选）
+    /// 音频引导（旧接口，单段）
     pub audio_guide: Option<crate::image::SdAudio>,
     /// 流匹配 shift 参数
     pub shift: Option<f64>,
@@ -1053,6 +1058,8 @@ impl Default for H3Params {
             context: None,
             reference_images: Vec::new(),
             last_frame: None,
+            reference_video_paths: Vec::new(),
+            reference_audio_paths: Vec::new(),
             reference_video: None,
             audio_guide: None,
             shift: None,

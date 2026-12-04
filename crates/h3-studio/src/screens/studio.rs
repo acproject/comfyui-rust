@@ -63,7 +63,7 @@ impl StudioMode {
         match self {
             StudioMode::T2VA => "INPUTS · TEXT-ONLY",
             StudioMode::Fl2VA => "INPUTS · FIRST / LAST FRAME",
-            StudioMode::Ref2VA => "INPUTS · REFERENCE IMAGES",
+            StudioMode::Ref2VA => "INPUTS · MULTIMODAL REFERENCES",
         }
     }
     /// Hint text inside the PROMPT text edit — guides what to describe for
@@ -106,6 +106,37 @@ impl Fl2VaSlot {
             Fl2VaSlot::First => "first frame",
             Fl2VaSlot::Last => "last frame",
         }
+    }
+
+    fn picker_target(self) -> AssetPickerTarget {
+        match self {
+            Fl2VaSlot::First => AssetPickerTarget::FirstFrame,
+            Fl2VaSlot::Last => AssetPickerTarget::LastFrame,
+        }
+    }
+}
+
+/// Which kind of material the asset-library picker is assigning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AssetPickerTarget {
+    FirstFrame,
+    LastFrame,
+    RefImage,
+    RefVideo,
+    RefAudio,
+}
+
+impl AssetPickerTarget {
+    fn asset_type(self) -> &'static str {
+        match self {
+            Self::FirstFrame | Self::LastFrame | Self::RefImage => "image",
+            Self::RefVideo => "video",
+            Self::RefAudio => "audio",
+        }
+    }
+
+    fn is_ref(self) -> bool {
+        matches!(self, Self::RefImage | Self::RefVideo | Self::RefAudio)
     }
 }
 
@@ -301,7 +332,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 let caps: Vec<(&str, StudioMode, bool)> = vec![
                     (tr(lang, "T2V · text-to-video"), StudioMode::T2VA, false),
                     (tr(lang, "FL2VA · first/last frame"), StudioMode::Fl2VA, false),
-                    (tr(lang, "Ref2VA · reference image"), StudioMode::Ref2VA, false),
+                    (tr(lang, "Ref2VA · image/video/audio"), StudioMode::Ref2VA, false),
                     (tr(lang, "Stereo audio"), StudioMode::T2VA, true),
                     (tr(lang, "INT8 model · 3-GPU split"), StudioMode::T2VA, true),
                 ];
@@ -376,21 +407,44 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                     ui.painter().text(Pos2::new(last_rect.center().x, last_rect.bottom() + 11.0), Align2::CENTER_CENTER, tr(lang, "LAST"), FontId::new(8.5, FontFamily::Monospace), mode.accent());
                 }
                 StudioMode::Ref2VA => {
-                    // Strip of up to 4 reference thumbnails across the top.
-                    let n = 4usize;
-                    let (tw, th, gap) = (48.0f32, 48.0f32, 6.0f32);
-                    let total_w = n as f32 * tw + (n as f32 - 1.0) * gap;
-                    let start_x = well.center().x - total_w / 2.0;
+                    let implicit_first = app.studio_ref_images.is_empty()
+                        && app.studio_ref_videos.is_empty()
+                        && app.studio_ref_audios.is_empty();
+                    let preview_image_count = if implicit_first {
+                        1
+                    } else {
+                        app.studio_ref_images.len()
+                    };
                     let top = well.top() + 12.0;
-                    for i in 0..n {
-                        let fname = app.input_images.get(i).cloned();
-                        let r = Rect::from_min_size(Pos2::new(start_x + i as f32 * (tw + gap), top), egui::vec2(tw, th));
-                        let key = format!("studio_ref2va_{}", i);
-                        paint_thumb(ui, app, &key, fname.as_deref(), r, mode.accent());
+                    let th = 48.0;
+                    if preview_image_count > 0 {
+                        let n = preview_image_count.min(9);
+                        let gap = 6.0f32;
+                        let tw = ((well.width() - 28.0 - gap * (n - 1) as f32) / n as f32)
+                            .clamp(20.0, 48.0);
+                        let total_w = n as f32 * tw + (n as f32 - 1.0) * gap;
+                        let start_x = well.center().x - total_w / 2.0;
+                        for i in 0..n {
+                            let fname = app.studio_ref_images.get(i).cloned()
+                                .or_else(|| app.input_images.first().cloned());
+                            let r = Rect::from_min_size(Pos2::new(start_x + i as f32 * (tw + gap), top), egui::vec2(tw, th));
+                            let key = format!("studio_ref_preview_{i}_{}", fname.clone().unwrap_or_default());
+                            paint_thumb(ui, app, &key, fname.as_deref(), r, mode.accent());
+                        }
                     }
-                    let label_rect = Rect::from_min_size(Pos2::new(well.left() + 14.0, top + th + 6.0), egui::vec2(84.0, 18.0));
+                    let shown_images = if implicit_first { 1 } else { app.studio_ref_images.len() };
+                    let summary = format!(
+                        "{} {} · {} {} · {} {}",
+                        shown_images,
+                        tr(lang, "images"),
+                        app.studio_ref_videos.len(),
+                        tr(lang, "videos"),
+                        app.studio_ref_audios.len(),
+                        tr(lang, "audios"),
+                    );
+                    let label_rect = Rect::from_min_size(Pos2::new(well.left() + 14.0, top + th + 6.0), egui::vec2(210.0, 18.0));
                     ui.painter().rect_filled(label_rect, 9.0, mode.accent_dim());
-                    ui.painter().text(label_rect.center(), Align2::CENTER_CENTER, tr(lang, "REFERENCE"), FontId::new(8.5, FontFamily::Monospace), mode.accent());
+                    ui.painter().text(label_rect.center(), Align2::CENTER_CENTER, summary, FontId::new(8.0, FontFamily::Monospace), mode.accent());
                 }
             }
 
@@ -415,7 +469,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 // reference JSON prompt is multi-paragraph with a timeline). ──
                 ui.colored_label(mode.accent(), egui::RichText::new(tr(lang, "PROMPT")).size(10.5).strong());
                 ui.add_space(4.0);
-                let _ = widgets::scroll_multiline(ui, &mut app.studio_prompt, 9, |te| {
+                let _ = widgets::scroll_multiline(ui, "studio_prompt_scroll", &mut app.studio_prompt, 9, |te| {
                     te.desired_rows(9)
                         .margin(egui::Margin::same(0))
                         .font(egui::TextStyle::Body)
@@ -436,8 +490,16 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add_space(12.0);
 
                 if widgets::primary_button(ui, tr(lang, "Generate Video"), ui.available_width() - 2.0, 40.0) {
-                    let graph = build_video_graph(app, mode);
-                    app.submit_workflow(graph, &tf(lang, "Video · {}", &[&mode.label()]), crate::app::OutputSlot::None);
+                    if mode == StudioMode::Ref2VA
+                        && !app.studio_ref_audios.is_empty()
+                        && app.studio_ref_images.is_empty()
+                        && app.studio_ref_videos.is_empty()
+                    {
+                        app.toast_warning(tr(lang, "Reference audio must be accompanied by at least one image or video"));
+                    } else {
+                        let graph = build_video_graph(app, mode);
+                        app.submit_workflow(graph, &tf(lang, "Video · {}", &[&mode.label()]), crate::app::OutputSlot::None);
+                    }
                 }
 
                 ui.add_space(8.0);
@@ -505,14 +567,18 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
         );
     }
 
-    // FPS + sampling steps.
-    ui.horizontal(|ui| {
-        ui.colored_label(color::text2(), egui::RichText::new("FPS").size(10.0));
-        ui.add(egui::Slider::new(&mut p.fps, 12..=30));
-        ui.add_space(8.0);
-        ui.colored_label(color::text2(), egui::RichText::new(tr(lang, "Steps")).size(10.0));
-        ui.add(egui::Slider::new(&mut p.steps, 1..=50));
-    });
+    // FPS + sampling steps: two independent rows avoid their minimum slider
+    // widths adding up and forcing the whole right column wider.
+    for (label, value, range) in [
+        ("FPS", &mut p.fps, 12..=30),
+        (tr(lang, "Steps"), &mut p.steps, 1..=50),
+    ] {
+        ui.horizontal(|ui| {
+            ui.colored_label(color::text2(), egui::RichText::new(label).size(10.0));
+            ui.add(egui::Slider::new(value, range));
+        });
+        ui.add_space(3.0);
+    }
     ui.add_space(5.0);
 
     // Seed + randomize.
@@ -527,7 +593,7 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
     ui.add_space(6.0);
 
     // Toggles that map straight to pipeline booleans.
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut p.embed_frames, tr(lang, "Embed frames"));
         ui.checkbox(&mut p.split_gpu, tr(lang, "Split GPU (3×V100)"));
         if ui
@@ -555,17 +621,28 @@ fn draw_model_card(ui: &mut egui::Ui, lang: crate::i18n::Lang, accent: Color32) 
     ui.add_space(6.0);
     for (k, v) in MODEL_INFO {
         ui.horizontal(|ui| {
-            ui.colored_label(color::text3(), egui::RichText::new(tr(lang, *k)).size(9.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(color::text(), egui::RichText::new(*v).monospace().size(8.5));
-            });
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_sized(
+                [72.0, 16.0],
+                egui::Label::new(
+                    egui::RichText::new(tr(lang, *k)).size(9.0).color(color::text3()),
+                ),
+            );
+            let value_w = (ui.available_width() - 2.0).max(40.0);
+            ui.add_sized(
+                [value_w, 16.0],
+                egui::Label::new(
+                    egui::RichText::new(*v).monospace().size(8.0).color(color::text2()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(*v);
         });
         ui.add_space(2.0);
     }
 }
 
 fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
-    let image = app.input_images.first().cloned().unwrap_or_else(|| "OK_033_00000.png".into());
     let prompt = if app.studio_prompt.trim().is_empty() {
         "Swordswoman walks through bamboo, rain falling, cloak moving, volumetric light, cinematic, wuxia, 35mm.".to_string()
     } else {
@@ -607,8 +684,22 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
             crate::workflows::fl2va_workflow(&p)
         }
         StudioMode::Ref2VA => {
+            // Before the user explicitly adds references, preserve the old
+            // behavior: use the first input-folder image when one exists.
+            let mut reference_images = app.studio_ref_images.clone();
+            if reference_images.is_empty() && app.studio_ref_videos.is_empty()
+                && app.studio_ref_audios.is_empty()
+            {
+                if let Some(first) = app.input_images.first() {
+                    reference_images.push(first.clone());
+                }
+            }
+            // An explicit video/audio selection suppresses the legacy implicit
+            // first image, so audio-only can be rejected instead of becoming i2v.
             let p = crate::workflows::Ref2VaParams {
-                reference_image: image.clone(),
+                reference_images,
+                reference_videos: app.studio_ref_videos.clone(),
+                reference_audios: app.studio_ref_audios.clone(),
                 prompt, split_gpu, fps, height, width, num_frames, seed, steps, embed_frames,
                 turbo_lora,
                 prefix: "h3_ref2va".into(),
@@ -840,26 +931,71 @@ fn clear_fl2va_slot(app: &mut H3App, slot: Fl2VaSlot) {
     app.textures.remove(key);
 }
 
-/// Open a native file picker, upload the chosen image into the server's input
-/// folder, and assign it to the slot. Mirrors the image-workflow `input_picker`.
-fn pick_local_file(app: &mut H3App, slot: Fl2VaSlot, lang: crate::i18n::Lang) {
+/// Append a Ref2VA reference, enforcing the same counts as the execution node.
+fn add_ref_name(app: &mut H3App, target: AssetPickerTarget, name: String) -> Result<(), &'static str> {
+    let len = match target {
+        AssetPickerTarget::RefImage => app.studio_ref_images.len(),
+        AssetPickerTarget::RefVideo => app.studio_ref_videos.len(),
+        AssetPickerTarget::RefAudio => app.studio_ref_audios.len(),
+        _ => return Ok(()),
+    };
+    let max = if target == AssetPickerTarget::RefImage { 9 } else { 3 };
+    let message = match target {
+        AssetPickerTarget::RefImage => "At most 9 reference images",
+        AssetPickerTarget::RefVideo => "At most 3 reference videos",
+        _ => "At most 3 reference audios",
+    };
+    if len >= max {
+        return Err(message);
+    }
+    let total = app.studio_ref_images.len() + app.studio_ref_videos.len() + app.studio_ref_audios.len();
+    if total >= 12 {
+        return Err("At most 12 reference files in total");
+    }
+    match target {
+        AssetPickerTarget::RefImage => app.studio_ref_images.push(name),
+        AssetPickerTarget::RefVideo => app.studio_ref_videos.push(name),
+        AssetPickerTarget::RefAudio => app.studio_ref_audios.push(name),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Open a native file picker and upload the chosen media into the server input
+/// folder. `/upload/input_image` stores arbitrary bytes under their filename;
+/// the execution node resolves that name for images, videos and audio alike.
+fn pick_local_file(app: &mut H3App, target: AssetPickerTarget, lang: crate::i18n::Lang) {
     use crate::i18n::tf;
+    let filters: &[&str] = match target.asset_type() {
+        "video" => &["mp4", "webm", "mov", "avi", "mkv"],
+        "audio" => &["wav", "mp3", "flac", "ogg", "m4a", "aac"],
+        _ => &["png", "jpg", "jpeg", "webp", "bmp"],
+    };
     if let Some(path) = rfd::FileDialog::new()
-        .add_filter("images", &["png", "jpg", "jpeg", "webp"])
+        .add_filter(target.asset_type(), filters)
         .pick_file()
     {
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("upload.png")
+            .unwrap_or("upload.bin")
             .to_string();
         if let Ok(bytes) = std::fs::read(&path) {
+            if target.is_ref() {
+                if let Err(msg) = add_ref_name(app, target, filename.clone()) {
+                    app.toast_warning(crate::i18n::tr(lang, msg));
+                    return;
+                }
+            } else if let AssetPickerTarget::FirstFrame = target {
+                set_fl2va_slot(app, Fl2VaSlot::First, filename.clone());
+            } else if let AssetPickerTarget::LastFrame = target {
+                set_fl2va_slot(app, Fl2VaSlot::Last, filename.clone());
+            }
             let client = app.client.clone();
             let fname = filename.clone();
             std::thread::spawn(move || {
                 let _ = client.upload_input_image(bytes, &fname);
             });
-            set_fl2va_slot(app, slot, filename.clone());
             // Force an immediate input-folder refresh so the new file is listed.
             app.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(999);
             app.set_toast(tf(lang, "Uploading {} · input folder", &[&filename]));
@@ -867,39 +1003,48 @@ fn pick_local_file(app: &mut H3App, slot: Fl2VaSlot, lang: crate::i18n::Lang) {
     }
 }
 
-/// Apply a resource-library asset to an FL2VA slot. Input-folder assets are
-/// referenced directly (strip the `input/` prefix); assets stored elsewhere
-/// (e.g. generated outputs) are copied into the input folder so `LoadImage`
-/// can load them by bare filename.
-fn apply_picked_asset(app: &mut H3App, slot: Fl2VaSlot, rel_path: &str, lang: crate::i18n::Lang) {
+/// Apply a resource-library asset. Input-folder assets are referenced directly
+/// (strip `input/`); generated outputs are copied into the input folder first.
+fn apply_picked_asset(app: &mut H3App, target: AssetPickerTarget, rel_path: &str, lang: crate::i18n::Lang) {
     use crate::i18n::{tf, tr};
-    let (image_name, need_copy) = if let Some(stripped) = rel_path.strip_prefix("input/") {
-        (stripped.to_string(), false)
+    let name = if let Some(stripped) = rel_path.strip_prefix("input/") {
+        stripped.to_string()
     } else {
-        let name = rel_path.rsplit('/').next().unwrap_or("asset.png");
-        (name.to_string(), true)
-    };
-    if need_copy {
+        let name = rel_path.rsplit('/').next().unwrap_or("asset.bin");
         let client = app.client.clone();
         let rel = rel_path.to_string();
-        let name = image_name.clone();
+        let upload_name = name.to_string();
         std::thread::spawn(move || {
             if let Ok(bytes) = client.view_asset(&rel) {
                 if !bytes.is_empty() {
-                    let _ = client.upload_input_image(bytes, &name);
+                    let _ = client.upload_input_image(bytes, &upload_name);
                 }
             }
         });
+        name.to_string()
+    };
+
+    if target.is_ref() {
+        if let Err(msg) = add_ref_name(app, target, name.clone()) {
+            app.toast_warning(tr(lang, msg));
+            return;
+        }
+    } else {
+        let slot = if target == AssetPickerTarget::FirstFrame {
+            Fl2VaSlot::First
+        } else {
+            Fl2VaSlot::Last
+        };
+        set_fl2va_slot(app, slot, name.clone());
+        let slot_label = tr(lang, slot.name_key()).to_string();
+        app.set_toast(tf(lang, "Set {} · {}", &[&slot_label, &name]));
     }
-    set_fl2va_slot(app, slot, image_name.clone());
     app.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(999);
-    let slot_label = tr(lang, slot.name_key()).to_string();
-    app.set_toast(tf(lang, "Set {} · {}", &[&slot_label, &image_name]));
 }
 
-/// Open the asset-library picker targeting `slot`, resetting to the first page.
-fn open_asset_picker(app: &mut H3App, slot: Fl2VaSlot) {
-    app.studio_asset_picker = Some(slot);
+/// Open the asset-library picker targeting `target`, resetting to page one.
+fn open_asset_picker(app: &mut H3App, target: AssetPickerTarget) {
+    app.studio_asset_picker = Some(target);
     app.studio_asset_picker_page = 0;
 }
 
@@ -973,7 +1118,7 @@ fn draw_frame_slot(
             );
         }
         if resp.clicked() {
-            open_asset_picker(app, slot);
+            open_asset_picker(app, slot.picker_target());
         }
         ui.add_space(3.0);
         // Filename caption (truncated to the column width).
@@ -988,11 +1133,11 @@ fn draw_frame_slot(
         let bw = (tw - 4.0) / 2.0;
         ui.horizontal(|ui| {
             if widgets::outline_button(ui, tr(lang, "Upload"), bw, 22.0) {
-                pick_local_file(app, slot, lang);
+                pick_local_file(app, slot.picker_target(), lang);
             }
             ui.add_space(4.0);
             if widgets::outline_button(ui, tr(lang, "Library"), bw, 22.0) {
-                open_asset_picker(app, slot);
+                open_asset_picker(app, slot.picker_target());
             }
         });
         if is_set {
@@ -1010,11 +1155,11 @@ fn draw_frame_slot(
     });
 }
 
-/// Asset-library picker modal — lists every image asset and lets the user click
-/// one to assign it to the FL2VA slot stored in `app.studio_asset_picker`.
+/// Asset-library picker modal — lists assets of the requested media type and
+/// assigns a click to the active frame slot or Ref2VA reference group.
 pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
     use crate::i18n::tr;
-    let Some(slot) = app.studio_asset_picker else {
+    let Some(target) = app.studio_asset_picker else {
         return;
     };
     let lang = app.lang();
@@ -1035,7 +1180,7 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
     if let Some(arr) = app.assets.get("assets").and_then(|v| v.as_array()) {
         for a in arr {
             let at = a.get("asset_type").and_then(|t| t.as_str()).unwrap_or("image");
-            if at != "image" {
+            if at != target.asset_type() {
                 continue;
             }
             let rel = a
@@ -1067,9 +1212,12 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
         ((screen.height() - win_h) / 2.0).max(0.0),
     );
 
-    let title = match slot {
-        Fl2VaSlot::First => tr(lang, "Select first frame"),
-        Fl2VaSlot::Last => tr(lang, "Select last frame"),
+    let title = match target {
+        AssetPickerTarget::FirstFrame => tr(lang, "Select first frame"),
+        AssetPickerTarget::LastFrame => tr(lang, "Select last frame"),
+        AssetPickerTarget::RefImage => tr(lang, "Select reference image"),
+        AssetPickerTarget::RefVideo => tr(lang, "Select reference video"),
+        AssetPickerTarget::RefAudio => tr(lang, "Select reference audio"),
     };
     let mut picked: Option<String> = None;
     let mut close = false;
@@ -1095,21 +1243,30 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
                 });
             });
             ui.add_space(4.0);
-            ui.colored_label(
-                color::text3(),
-                tr(lang, "Choose an image from the resource library"),
-            );
+            let subtitle = match target {
+                AssetPickerTarget::RefVideo => tr(lang, "Choose a video from the resource library"),
+                AssetPickerTarget::RefAudio => tr(lang, "Choose audio from the resource library"),
+                _ => tr(lang, "Choose an image from the resource library"),
+            };
+            ui.colored_label(color::text3(), subtitle);
             ui.add_space(10.0);
 
             if cards.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.0);
-                    ui.colored_label(color::text2(), tr(lang, "No images in the library yet"));
+                    let empty = match target {
+                        AssetPickerTarget::RefVideo => tr(lang, "No videos in the library yet"),
+                        AssetPickerTarget::RefAudio => tr(lang, "No audio in the library yet"),
+                        _ => tr(lang, "No images in the library yet"),
+                    };
+                    ui.colored_label(color::text2(), empty);
                     ui.add_space(6.0);
-                    ui.colored_label(
-                        color::text3(),
-                        tr(lang, "Upload images on the Assets screen first"),
-                    );
+                    let hint = match target {
+                        AssetPickerTarget::RefVideo => tr(lang, "Upload videos on the Assets screen first"),
+                        AssetPickerTarget::RefAudio => tr(lang, "Upload audio on the Assets screen first"),
+                        _ => tr(lang, "Upload images on the Assets screen first"),
+                    };
+                    ui.colored_label(color::text3(), hint);
                 });
             } else {
                 // ── Pagination: only the current page is rendered and only its
@@ -1125,13 +1282,16 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
                 let end = (start + PAGE_SIZE).min(total);
                 let page_cards = &cards[start..end];
                 // Request thumbnails only for cards on the current page.
-                for c in page_cards {
-                    if app.textures.peek(&c.key).is_none() && !app.pending_inputs.contains(&c.key) {
-                        app.request_asset_bytes(&c.key, &c.rel_path);
+                if target.asset_type() == "image" {
+                    for c in page_cards {
+                        if app.textures.peek(&c.key).is_none() && !app.pending_inputs.contains(&c.key) {
+                            app.request_asset_bytes(&c.key, &c.rel_path);
+                        }
                     }
                 }
                 let grid_h = win_h - 150.0;
                 egui::ScrollArea::vertical()
+                    .id_salt("studio_asset_picker_scroll")
                     .max_height(grid_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1176,8 +1336,17 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
                                             Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
                                             Color32::WHITE,
                                         );
-                                    } else {
+                                    } else if target.asset_type() == "image" {
                                         crate::placeholder::silhouette(ui, thumb, color::amber());
+                                    } else {
+                                        let kind = if target == AssetPickerTarget::RefVideo { "VIDEO" } else { "AUDIO" };
+                                        ui.painter().text(
+                                            thumb.center(),
+                                            Align2::CENTER_CENTER,
+                                            kind,
+                                            FontId::new(11.0, FontFamily::Monospace),
+                                            color::amber(),
+                                        );
                                     }
                                     ui.painter().text(
                                         Pos2::new(rect.left() + 8.0, rect.bottom() - 10.0),
@@ -1226,39 +1395,166 @@ pub fn draw_asset_picker(app: &mut H3App, ctx: &egui::Context) {
         app.studio_asset_picker = None;
     }
     if let Some(rel) = picked {
-        apply_picked_asset(app, slot, &rel, lang);
+        apply_picked_asset(app, target, &rel, lang);
         app.studio_asset_picker = None;
     }
 }
 
-/// Ref2VA left panel — 2×2 grid of reference-image wells; empty slots show a
-/// silhouette so the "up to 4 references" contract is visible.
+fn ref_section_header(
+    ui: &mut egui::Ui,
+    lang: crate::i18n::Lang,
+    title: &str,
+    count: usize,
+    max: usize,
+    target: AssetPickerTarget,
+    app: &mut H3App,
+    accent: Color32,
+) {
+    use crate::i18n::tr;
+    ui.horizontal(|ui| {
+        ui.colored_label(
+            accent,
+            egui::RichText::new(format!("{title}  {count}/{max}")).size(9.0).strong(),
+        );
+        let gap = (ui.available_width() - 110.0).max(4.0);
+        ui.add_space(gap);
+        if widgets::outline_button(ui, tr(lang, "Upload"), 50.0, 19.0) {
+            pick_local_file(app, target, lang);
+        }
+        if widgets::outline_button(ui, tr(lang, "Library"), 52.0, 19.0) {
+            open_asset_picker(app, target);
+        }
+    });
+}
+
+/// Ref2VA left panel — up to 9 images, 3 videos and 3 audios (12 files total).
 fn draw_ref2va_inputs(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang, accent: Color32) {
     use crate::i18n::tr;
-    let avail = ui.available_width();
-    let gap = 8.0;
-    let tw = (avail - gap) / 2.0;
-    let th = 88.0;
-    let fnames: Vec<Option<String>> = (0..4).map(|i| app.input_images.get(i).cloned()).collect();
-    for row in 0..2 {
-        ui.horizontal(|ui| {
-            for col in 0..2 {
-                let idx = row * 2 + col;
-                if col > 0 {
-                    ui.add_space(gap);
+    let images = app.studio_ref_images.clone();
+    let videos = app.studio_ref_videos.clone();
+    let audios = app.studio_ref_audios.clone();
+
+    // No nested vertical scroll area here: the whole Studio page scrolls.
+    // A second scroll viewport clipped the video/audio groups in the narrow
+    // left column. push_id keeps the reference widgets' IDs distinct.
+    ui.push_id("studio_ref_media", |ui| {
+            ref_section_header(ui, lang, tr(lang, "IMAGES"), images.len(), 9, AssetPickerTarget::RefImage, app, accent);
+            ui.add_space(5.0);
+            if images.is_empty() {
+                ui.colored_label(
+                    color::text3(),
+                    egui::RichText::new(tr(lang, "Up to 9 images; empty uses the first input image"))
+                        .size(9.0),
+                );
+            } else {
+                let cols = 3usize;
+                let gap = 6.0;
+                let tw = (ui.available_width() - gap * (cols - 1) as f32) / cols as f32;
+                let mut remove = None;
+                for i in (0..images.len()).step_by(cols) {
+                    if i > 0 {
+                        ui.add_space(5.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for j in i..(i + cols).min(images.len()) {
+                            let Some(item_name) = images.get(j) else { continue };
+                            ui.vertical(|ui| {
+                                ui.set_width(tw);
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(tw, 54.0),
+                                    egui::Sense::hover(),
+                                );
+                                let key = format!("studio_ref_img_{j}_{item_name}");
+                                paint_thumb(ui, app, &key, Some(item_name), r, accent);
+                                let row_w = ui.available_width();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.add_sized(
+                                        [row_w - 20.0, 16.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(truncate_str(item_name, 12))
+                                                .size(8.0)
+                                                .color(color::text3()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(item_name);
+                                    if close_button(ui, 16.0) {
+                                        remove = Some(j);
+                                    }
+                                });
+                            });
+                        }
+                    });
                 }
-                ui.vertical(|ui| {
-                    ui.set_width(tw);
-                    ui.colored_label(accent, egui::RichText::new(format!("#{}", idx + 1)).size(8.5).strong());
-                    ui.add_space(4.0);
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::hover());
-                    let key = format!("studio_ref2va_{}", idx);
-                    paint_thumb(ui, app, &key, fnames[idx].as_deref(), r, accent);
+                if let Some(i) = remove {
+                    let name = app.studio_ref_images.remove(i);
+                    let key = format!("studio_ref_img_{i}_{name}");
+                    app.pending_inputs.remove(&key);
+                    app.textures.remove(&key);
+                }
+            }
+
+            ui.add_space(10.0);
+            ref_section_header(ui, lang, tr(lang, "VIDEOS"), videos.len(), 3, AssetPickerTarget::RefVideo, app, accent);
+            ui.add_space(3.0);
+            ui.colored_label(
+                color::text3(),
+                egui::RichText::new(tr(lang, "2–15s each · total ≤15s")).size(8.5),
+            );
+            let mut remove_video = None;
+            for (i, name) in videos.iter().enumerate() {
+                let row_w = ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_sized(
+                        [row_w - 26.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}. {}", i + 1, name)).size(9.0),
+                        )
+                        .truncate(),
+                    );
+                    if close_button(ui, 18.0) {
+                        remove_video = Some(i);
+                    }
                 });
             }
+            if let Some(i) = remove_video {
+                app.studio_ref_videos.remove(i);
+            }
+
+            ui.add_space(10.0);
+            ref_section_header(ui, lang, tr(lang, "AUDIOS"), audios.len(), 3, AssetPickerTarget::RefAudio, app, accent);
+            ui.add_space(3.0);
+            ui.colored_label(
+                color::text3(),
+                egui::RichText::new(tr(lang, "2–15s each · total ≤15s · needs an image or video")).size(8.5),
+            );
+            let mut remove_audio = None;
+            for (i, name) in audios.iter().enumerate() {
+                let row_w = ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_sized(
+                        [row_w - 26.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}. {}", i + 1, name)).size(9.0),
+                        )
+                        .truncate(),
+                    );
+                    if close_button(ui, 18.0) {
+                        remove_audio = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove_audio {
+                app.studio_ref_audios.remove(i);
+            }
         });
-        ui.add_space(6.0);
-    }
-    ui.add_space(4.0);
-    ui.colored_label(color::text3(), egui::RichText::new(tr(lang, "Reference guides the subject's look and motion")).size(9.5));
+        ui.add_space(5.0);
+        ui.colored_label(
+            color::text3(),
+            egui::RichText::new(tr(lang, "Up to 12 files total · reference guides look, motion and sound")).size(9.0),
+        );
 }

@@ -210,6 +210,7 @@ pub fn key_val(ui: &mut egui::Ui, label: &str, value: &str) {
 /// `build` (hint text, colors, margins, etc.).
 pub fn scroll_multiline(
     ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
     text: &mut String,
     max_rows: usize,
     build: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
@@ -221,6 +222,7 @@ pub fn scroll_multiline(
     // without triggering an early scrollbar (covers TextEdit's inner padding).
     let max_height = row_h * max_rows as f32 + 20.0;
     egui::ScrollArea::vertical()
+        .id_salt(id_salt)
         .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {

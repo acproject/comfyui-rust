@@ -108,8 +108,135 @@ fn detect_turbo_lora(model_dir: &Path, mode: H3Mode) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an IMAGE input value (LoadImage `{path}` / `{images:[…]}` envelope
-/// or an inline serialized `SdImage`) into decoded images.
+/// Resolve a media filename under the server input directory. Absolute paths
+/// and already-relative `input/...` paths are accepted for API workflows.
+fn resolve_input_media_path(path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let input_dir = std::env::var("COMFY_INPUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("input"));
+    if let Some(rest) = path.strip_prefix("input/") {
+        input_dir.join(rest)
+    } else {
+        input_dir.join(p)
+    }
+}
+
+fn absolute_media_path(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// ffprobe duration in seconds; `None` when no working probe can read the file.
+fn media_duration_secs(path: &Path) -> Option<f64> {
+    // /usr/local/bin/ffprobe can be present but fail to start due to missing
+    // shared libraries; try the distro build before the PATH lookup.
+    for probe in ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe", "/bin/ffprobe", "ffprobe"] {
+        let Ok(out) = std::process::Command::new(probe)
+            .arg("-v").arg("error")
+            .arg("-show_entries").arg("format=duration")
+            .arg("-of").arg("default=noprint_wrappers=1:nokey=1")
+            .arg(path)
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            if let Ok(duration) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+                return Some(duration);
+            }
+        }
+    }
+    None
+}
+
+fn validate_ref_duration(
+    kind: &str,
+    path: &Path,
+    duration: f64,
+    total: &mut f64,
+) -> Result<(), String> {
+    if !(2.0..=15.0).contains(&duration) {
+        return Err(format!(
+            "Each reference {kind} must be 2–15 seconds; '{}' is {duration:.2}s",
+            path.display()
+        ));
+    }
+    *total += duration;
+    if *total > 15.0 + 1e-6 {
+        return Err(format!(
+            "Total reference {kind} duration must not exceed 15 seconds (got {:.2}s)",
+            *total
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the official Ref2VA limits. Audio may accompany an image/video but
+/// never be the only reference modality. Returns resolved absolute paths.
+fn validate_ref_media(
+    node_id: &str,
+    images: usize,
+    videos: &[String],
+    audios: &[String],
+) -> Result<(Vec<String>, Vec<String>), ExecutorError> {
+    let fail = |message: String| ExecutorError::NodeExecutionFailed {
+        node_id: node_id.to_string(),
+        message,
+    };
+    if images > 9 {
+        return Err(fail(format!("Ref2VA accepts at most 9 reference images, got {images}")));
+    }
+    if videos.len() > 3 || audios.len() > 3 {
+        return Err(fail("Ref2VA accepts at most 3 reference videos and 3 reference audios".into()));
+    }
+    if images + videos.len() + audios.len() > 12 {
+        return Err(fail("Ref2VA accepts at most 12 reference files in total".into()));
+    }
+    if images + videos.len() == 0 && !audios.is_empty() {
+        return Err(fail("Reference audio must be accompanied by at least one image or video".into()));
+    }
+
+    let mut video_total = 0.0;
+    let mut audio_total = 0.0;
+    let mut resolved_videos = Vec::new();
+    let mut resolved_audios = Vec::new();
+    for (kind, paths, total) in [
+        ("video", videos, &mut video_total),
+        ("audio", audios, &mut audio_total),
+    ] {
+        for name in paths {
+            let path = resolve_input_media_path(name);
+            if !path.is_file() {
+                return Err(fail(format!("Reference {kind} not found: {}", path.display())));
+            }
+            let duration = media_duration_secs(&path).ok_or_else(|| {
+                fail(format!("Cannot read duration of reference {kind}: {}", path.display()))
+            })?;
+            validate_ref_duration(kind, &path, duration, total).map_err(&fail)?;
+            let absolute = absolute_media_path(path);
+            if kind == "video" {
+                resolved_videos.push(absolute.to_string_lossy().to_string());
+            } else {
+                resolved_audios.push(absolute.to_string_lossy().to_string());
+            }
+        }
+    }
+    Ok((resolved_videos, resolved_audios))
+}
+
+/// Split a reference list supplied either as a JSON array or as newline-separated
+/// paths (the form emitted by MultiImageLoader-style text boxes).
+fn parse_ref_names(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        Value::String(text) => text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn resolve_input_images(value: &Value, node_id: &str) -> Result<Vec<SdImage>, ExecutorError> {
     let decode_path = |path: &str| -> Result<SdImage, ExecutorError> {
         let p = Path::new(path);
@@ -285,6 +412,19 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
                     type_name: "IMAGE".to_string(),
                     extra: HashMap::new(),
                 });
+                // Ref2VA 多路参考：路径数组或换行分隔的输入目录文件名。
+                m.insert("reference_images".to_string(), InputTypeSpec {
+                    type_name: "STRING".to_string(),
+                    extra: HashMap::new(),
+                });
+                m.insert("reference_videos".to_string(), InputTypeSpec {
+                    type_name: "STRING".to_string(),
+                    extra: HashMap::new(),
+                });
+                m.insert("reference_audios".to_string(), InputTypeSpec {
+                    type_name: "STRING".to_string(),
+                    extra: HashMap::new(),
+                });
                 // 末尾关键帧（fl2va 首尾帧模式）；仅 i2va 模式下生效。
                 m.insert("last_frame".to_string(), InputTypeSpec {
                     type_name: "IMAGE".to_string(),
@@ -323,6 +463,12 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
 
     registry.register(class_def, Arc::new(move |ctx, node, node_id| {
         let image_in = ctx.resolve_input(node_id, "image").unwrap_or_else(|_| json!(null));
+        let ref_image_names = ctx.resolve_input(node_id, "reference_images")
+            .map(|v| parse_ref_names(&v)).unwrap_or_default();
+        let ref_video_names = ctx.resolve_input(node_id, "reference_videos")
+            .map(|v| parse_ref_names(&v)).unwrap_or_default();
+        let ref_audio_names = ctx.resolve_input(node_id, "reference_audios")
+            .map(|v| parse_ref_names(&v)).unwrap_or_default();
         let last_frame_in = ctx.resolve_input(node_id, "last_frame").unwrap_or_else(|_| json!(null));
         let context_in = ctx.resolve_input(node_id, "context").unwrap_or_else(|_| json!(null));
         let model_label = node.inputs.get("minimax_h3_model")
@@ -398,9 +544,17 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
                 })?;
 
             let mut images = resolve_input_images(&image_in, &node_id_str)?;
+            let mut named_images = Vec::new();
+            for name in &ref_image_names {
+                let path = resolve_input_media_path(name);
+                let value = json!({ "path": path.to_string_lossy() });
+                named_images.extend(resolve_input_images(&value, &node_id_str)?);
+            }
             // 末尾关键帧（可选）：仅 i2va fl2va 首尾帧模式使用。
             let last_frames = resolve_input_images(&last_frame_in, &node_id_str).unwrap_or_default();
 
+            let mut params_video_paths = Vec::new();
+            let mut params_audio_paths = Vec::new();
             // auto：有图走 i2va(fl2va)，无图走 t2va。
             let (h3_mode, variant) = match mode.as_str() {
                 "t2va" => (H3Mode::T2VA, "fl2va".to_string()),
@@ -414,12 +568,23 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
                     (H3Mode::I2VA, "fl2va".to_string())
                 }
                 "ref2va" => {
-                    if images.is_empty() {
+                    if images.is_empty() && named_images.is_empty()
+                        && ref_video_names.is_empty() && ref_audio_names.is_empty()
+                    {
                         return Err(ExecutorError::NodeExecutionFailed {
                             node_id: node_id_str.clone(),
-                            message: "ref2va mode requires at least one reference IMAGE".to_string(),
+                            message: "ref2va mode requires at least one image, video or audio reference".to_string(),
                         });
                     }
+                    let (videos, audios) = validate_ref_media(
+                        &node_id_str,
+                        images.len() + named_images.len(),
+                        &ref_video_names,
+                        &ref_audio_names,
+                    )?;
+                    images.append(&mut named_images);
+                    params_video_paths = videos;
+                    params_audio_paths = audios;
                     (H3Mode::Ref2VA, "ref2va".to_string())
                 }
                 _ => {
@@ -461,6 +626,8 @@ fn register_h3_pipeline(registry: &mut NodeRegistry) {
                 .with_split_gpu(split_gpu)
                 .with_fps(fps);
             params.mode = h3_mode;
+            params.reference_video_paths = params_video_paths;
+            params.reference_audio_paths = params_audio_paths;
             // Optional turbo LoRA: an explicit lora_path wins; otherwise
             // auto-detect the 4-step adapter next to the model repo when the
             // workflow opted in (turbo_lora=true).
@@ -849,6 +1016,39 @@ mod tests {
     }
 
     #[test]
+    fn ref_counts_and_audio_combination_are_validated_without_ffprobe() {
+        let err = validate_ref_media("n", 10, &[], &[]).unwrap_err().to_string();
+        assert!(err.contains("at most 9"));
+        let four_videos = vec!["a".to_string(); 4];
+        let err = validate_ref_media("n", 0, &four_videos, &[]).unwrap_err().to_string();
+        assert!(err.contains("at most 3"));
+        let err = validate_ref_media("n", 0, &[], &["a".into()]).unwrap_err().to_string();
+        assert!(err.contains("must be accompanied"));
+        let three_videos = vec!["v".to_string(); 3];
+        let three_audios = vec!["a".to_string(); 3];
+        let err = validate_ref_media("n", 9, &three_videos, &three_audios)
+            .unwrap_err().to_string();
+        assert!(err.contains("at most 12"));
+        // 9 images alone never touches ffprobe and is within the total cap.
+        assert!(validate_ref_media("n", 9, &[], &[]).is_ok());
+        assert_eq!(parse_ref_names(&json!(["a.png", "b.png"])).len(), 2);
+        assert_eq!(parse_ref_names(&json!("a.mp4\nb.mp4\n")).len(), 2);
+    }
+
+    #[test]
+    fn ref_duration_bounds_and_total_are_enforced() {
+        let p = Path::new("v.mp4");
+        let mut total = 0.0;
+        assert!(validate_ref_duration("video", p, 2.0, &mut total).is_ok());
+        assert!(validate_ref_duration("video", p, 13.0, &mut total).is_ok());
+        assert!(validate_ref_duration("video", p, 0.0, &mut total).is_err());
+        assert!(validate_ref_duration("video", p, 15.01, &mut total).is_err());
+        let mut total = 0.0;
+        assert!(validate_ref_duration("audio", p, 15.0, &mut total).is_ok());
+        assert!(validate_ref_duration("audio", p, 2.0, &mut total).is_err());
+    }
+
+    #[test]
     fn minimax_nodes_registered() {
         let mut registry = NodeRegistry::new();
         crate::builtin_nodes::register_builtin_nodes(&mut registry);
@@ -861,6 +1061,9 @@ mod tests {
         assert!(h3.input_types.required.contains_key("minimax_h3_model"));
         assert!(h3.input_types.optional.contains_key("context"));
         assert!(h3.input_types.optional.contains_key("num_frames"));
+        assert!(h3.input_types.optional.contains_key("reference_images"));
+        assert!(h3.input_types.optional.contains_key("reference_videos"));
+        assert!(h3.input_types.optional.contains_key("reference_audios"));
 
         let ir = registry.get_class_def("MiniMaxH3ContextIR").unwrap();
         assert_eq!(ir.output_types, vec![IoType::H3Context, IoType::String]);

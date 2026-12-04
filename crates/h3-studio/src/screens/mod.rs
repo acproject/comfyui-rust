@@ -21,6 +21,7 @@ use egui::Rect;
 /// central panel's UI.
 pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
     let scroll = egui::ScrollArea::both()
+        .id_salt("screen_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);

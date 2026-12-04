@@ -233,7 +233,9 @@ pub fn t2va_workflow(p: &T2VaParams) -> Value {
 /// The selected image is passed as the reference; the INT8 model dir + 3-GPU
 /// split keep it within 3× V100 32 GB.
 pub struct Ref2VaParams {
-    pub reference_image: String,
+    pub reference_images: Vec<String>,
+    pub reference_videos: Vec<String>,
+    pub reference_audios: Vec<String>,
     pub prompt: String,
     pub split_gpu: bool,
     pub fps: u32,
@@ -249,14 +251,16 @@ pub struct Ref2VaParams {
 
 pub fn ref2va_workflow(p: &Ref2VaParams) -> Value {
     json!({
-        "load_ref": { "class_type": "LoadImage", "inputs": { "image": p.reference_image } },
         "pipeline": {
             "class_type": "MiniMaxH3Pipeline",
             "inputs": {
                 "minimax_h3_model": "MiniMax-H3",
                 "mode": "ref2va",
                 "prompt": p.prompt,
-                "image": ["load_ref", 0],
+                // Newline strings avoid `[node_id, output_index]` link ambiguity.
+                "reference_images": p.reference_images.join("\n"),
+                "reference_videos": p.reference_videos.join("\n"),
+                "reference_audios": p.reference_audios.join("\n"),
                 "embed_frames": p.embed_frames,
                 "fps": p.fps,
                 "height": p.height,

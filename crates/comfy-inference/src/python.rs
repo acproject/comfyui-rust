@@ -1184,13 +1184,22 @@ impl PythonBackend {
                 if variant == "ref2va" || (variant.is_empty() && matches!(params.mode, H3Mode::Ref2VA)) {
                     if params.reference_video.is_some() || params.audio_guide.is_some() {
                         return Err(InferenceError::InvalidParameter(
-                            "Python H3 fallback currently supports image references only for ref2va \
-                             (video/audio references are not wired through)".to_string()
+                            "Decoded reference_video/audio_guide inputs are not supported by the \
+                             Python H3 path; pass reference_video_paths/reference_audio_paths"
+                                .to_string(),
                         ));
                     }
                     let mut refs = Vec::new();
                     for img in &params.reference_images {
                         refs.push((Self::write_temp_png(img, "py_h3_ref")?, "@image".to_string()));
+                    }
+                    // Keep original media paths: h3_generate.py passes them to
+                    // VideoReference.from_file / AudioReference.from_file.
+                    for path in &params.reference_video_paths {
+                        refs.push((PathBuf::from(path), "@video".to_string()));
+                    }
+                    for path in &params.reference_audio_paths {
+                        refs.push((PathBuf::from(path), "@audio".to_string()));
                     }
                     ("ref2va", Vec::new(), refs)
                 } else {

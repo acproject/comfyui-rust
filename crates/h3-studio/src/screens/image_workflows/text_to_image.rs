@@ -43,7 +43,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add_space(14.0);
                 ui.colored_label(color::text2(), egui::RichText::new(tr(lang, "PROMPT")).size(9.5).strong());
                 ui.add_space(4.0);
-                let _ = widgets::scroll_multiline(ui, &mut app.t2i_prompt, 5, |te| {
+                let _ = widgets::scroll_multiline(ui, "t2i_prompt_scroll", &mut app.t2i_prompt, 5, |te| {
                     te.desired_rows(5)
                         .margin(egui::Margin::same(6))
                         .font(egui::TextStyle::Body)

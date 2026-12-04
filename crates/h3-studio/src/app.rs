@@ -405,9 +405,14 @@ pub struct H3App {
     /// FL2VA last-frame image selection. `None` falls back to the second
     /// server-listed input image, then to the first frame.
     pub studio_fl2va_last: Option<String>,
-    /// When set, the asset-library picker modal is open and a picked image is
-    /// assigned to this FL2VA slot (first or last frame).
-    pub studio_asset_picker: Option<crate::screens::studio::Fl2VaSlot>,
+    /// Ref2VA ordered image references.
+    pub studio_ref_images: Vec<String>,
+    /// Ref2VA video references (2–15s each, 15s total; validated server-side).
+    pub studio_ref_videos: Vec<String>,
+    /// Ref2VA standalone audio references (2–15s each, 15s total).
+    pub studio_ref_audios: Vec<String>,
+    /// When set, the asset-library picker modal is open for this target.
+    pub studio_asset_picker: Option<crate::screens::studio::AssetPickerTarget>,
     /// Current page inside the asset-library picker (0-based). Reset to 0 when
     /// the picker opens; only the current page's thumbnails are requested/rendered.
     pub studio_asset_picker_page: usize,
@@ -538,6 +543,9 @@ impl H3App {
             studio_params: crate::screens::studio::StudioParams::default(),
             studio_fl2va_first: None,
             studio_fl2va_last: None,
+            studio_ref_images: Vec::new(),
+            studio_ref_videos: Vec::new(),
+            studio_ref_audios: Vec::new(),
             studio_asset_picker: None,
             studio_asset_picker_page: 0,
             cine_prompt: String::new(),
