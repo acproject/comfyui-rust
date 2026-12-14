@@ -202,29 +202,98 @@ pub fn snap_frames(sec: f32, fps: u32) -> u32 {
     (raw + add).clamp(123, 362) as u32
 }
 
-/// Largest frame count that fits the GPU0 VRAM budget for a given resolution,
-/// snapped DOWN to H3's 17k+5 grid. Mirrors the empirical model in
-/// `h3_generate.py::enforce_memory_safe_frames`, fit to two measured points on
-/// the 3x V100 32GB box: 121f @ 1344x768 -> 25.2 GiB (safe), 226f -> ~31.9 GiB
-/// (OOM). This is an advisory UI hint; the backend enforces the real cap.
-fn vram_safe_frames(width: u32, height: u32) -> u32 {
-    let (anchor_w, anchor_h) = (1344.0_f64, 768.0_f64);
-    let (f_safe, peak_safe) = (121.0_f64, 25.2_f64);
-    let (f_oom, peak_oom) = (226.0_f64, 31.9_f64);
-    let anchor_pixels = anchor_w * anchor_h;
-    let coeff = (peak_oom - peak_safe) / (anchor_pixels * (f_oom - f_safe));
-    let base = peak_safe - coeff * anchor_pixels * f_safe;
-    let total_gib = 31.73_f64; // Tesla V100 32GB
-    let budget_frac = 0.86_f64;
-    let budget_gib = (total_gib * budget_frac).max(peak_safe);
-    if budget_gib <= base {
-        return 123;
+/// VRAM estimate for the measured 3×V100 INT8 split path. This deliberately
+/// mirrors h3_generate.py: resident blocks for short sequences, CPU paging
+/// for long/video-reference workloads, and extra activation reserve for refs.
+#[derive(Clone, Copy, Debug)]
+struct VramAdvice {
+    cap_frames: u32,
+    estimated_peak_gb: f64,
+    budget_gb: f64,
+    paged: bool,
+}
+
+fn vram_advice(
+    width: u32,
+    height: u32,
+    requested_frames: u32,
+    total_gib: f64,
+    video_ref: bool,
+    image_refs: usize,
+) -> Option<VramAdvice> {
+    if total_gib <= 0.0 || width == 0 || height == 0 {
+        return None;
     }
-    let max_f = (budget_gib - base) / (coeff * width as f64 * height as f64);
+    let pixels = width as f64 * height as f64;
+    let activation_gb = 9.45e-8 * requested_frames as f64 * pixels
+        + if video_ref { 4.0 } else { 0.0 };
+    let paged = video_ref || activation_gb > 12.5;
+    // Visual reference blocks stay packed with the generated tokens. The
+    // measured heavy case (video + six images) needs substantially more
+    // headroom than video alone; keep the reserve conservative per image.
+    let image_gb = 0.5 * image_refs.min(9) as f64;
+    let reference_gb = if video_ref { 4.0 + image_gb } else { image_gb };
+
+    let (base, coeff, budget_gib) = if paged {
+        (7.3, 1.08e-7, total_gib * 0.92)
+    } else {
+        let anchor_pixels = 1344.0 * 768.0;
+        let peak_safe = 25.2;
+        let coeff = (31.9 - peak_safe) / (anchor_pixels * (226.0 - 121.0));
+        let base = peak_safe - coeff * anchor_pixels * 121.0;
+        (base, coeff, (total_gib * 0.86).max(peak_safe))
+    };
+    let per_frame = coeff * pixels;
+    let max_f = (budget_gib - base - reference_gb) / per_frame;
     let safe = max_f.floor() as i64;
     let k = ((safe - 5) / 17).max(0);
-    let aligned = 17 * k + 5;
-    aligned.max(123) as u32
+    let formula_cap = (17 * k + 5).max(124) as u32;
+    // 124f with six images + a 15s video completed on this exact box. Do not
+    // present the formula's extrapolated 125–153f range as equally proven.
+    let cap_frames = if video_ref && image_refs >= 3 && pixels >= 1216.0 * 768.0 {
+        formula_cap.min(124)
+    } else {
+        formula_cap
+    };
+    let estimated_peak_gb = base + per_frame * requested_frames as f64 + reference_gb;
+    Some(VramAdvice { cap_frames, estimated_peak_gb, budget_gb: budget_gib, paged })
+}
+
+fn studio_vram_advice(app: &H3App, mode: StudioMode, frames: u32) -> Option<VramAdvice> {
+    if !app.studio_params.split_gpu {
+        return None;
+    }
+    let total_gib = app.gpus.first().map(|g| g.vram_total_mb / 1024.0).unwrap_or(0.0);
+    let (images, videos) = if mode == StudioMode::Ref2VA {
+        (app.studio_ref_images.len(), app.studio_ref_videos.len())
+    } else {
+        (0, 0)
+    };
+    vram_advice(
+        app.studio_params.width,
+        app.studio_params.height,
+        frames,
+        total_gib,
+        videos > 0,
+        images,
+    )
+}
+
+fn duration_for_frame_cap(frames: u32, fps: u32) -> f32 {
+    // One frame below the 17k+5 target snaps UP to it, avoiding a floating
+    // point round that could land on the next valid grid point.
+    frames.saturating_sub(1) as f32 / fps.max(1) as f32
+}
+
+fn apply_safe_frame_limit(app: &mut H3App, mode: StudioMode) -> Option<(u32, u32)> {
+    let requested = app.studio_params.num_frames();
+    let advice = studio_vram_advice(app, mode, requested)?;
+    if requested <= advice.cap_frames {
+        return None;
+    }
+    let cap = advice.cap_frames;
+    app.studio_params.duration_sec = duration_for_frame_cap(cap, app.studio_params.fps);
+    Some((requested, cap))
 }
 
 /// Non-cryptographic PRNG for the "randomize seed" button (no `rand` dep).
@@ -482,7 +551,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                 ui.add_space(10.0);
 
                 // ── PARAMETERS — every control maps to a real pipeline input. ──
-                draw_params_panel(ui, app, lang, mode.accent());
+                draw_params_panel(ui, app, mode, lang, mode.accent());
                 ui.add_space(10.0);
 
                 // ── MODEL — read-only display of which files get loaded. ──
@@ -497,6 +566,13 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
                     {
                         app.toast_warning(tr(lang, "Reference audio must be accompanied by at least one image or video"));
                     } else {
+                        if let Some((requested, cap)) = apply_safe_frame_limit(app, mode) {
+                            app.toast_warning(tf(
+                                lang,
+                                "VRAM protection: {} frames reduced to {} frames for these references",
+                                &[&requested, &cap],
+                            ));
+                        }
                         let graph = build_video_graph(app, mode);
                         app.submit_workflow(graph, &tf(lang, "Video · {}", &[&mode.label()]), crate::app::OutputSlot::None);
                     }
@@ -513,7 +589,7 @@ pub fn draw(app: &mut H3App, ui: &mut egui::Ui) {
 /// PARAMETERS section — resolution preset, duration→frames, fps, steps, seed
 /// (+randomize), and the embed/split toggles. Everything writes through to
 /// `app.studio_params`, which `build_video_graph` reads on submit.
-fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang, accent: Color32) {
+fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, mode: StudioMode, lang: crate::i18n::Lang, accent: Color32) {
     use crate::i18n::tr;
     ui.colored_label(accent, egui::RichText::new(tr(lang, "PARAMETERS")).size(10.5).strong());
     ui.add_space(6.0);
@@ -550,21 +626,67 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
     });
     ui.add_space(5.0);
 
-    // VRAM budget warning: if the requested frames exceed the GPU0 safe
-    // envelope for this resolution, the backend will cap them (see
-    // h3_generate.py). Tell the user up front so a shorter clip isn't a
-    // surprise.
-    let cap = vram_safe_frames(p.width, p.height);
-    if p.num_frames() > cap {
-        ui.colored_label(
-            color::amber(),
-            egui::RichText::new(crate::i18n::tf(
-                lang,
-                "VRAM: {} frames @ {}×{} exceeds the GPU budget; generation will cap to {} frames. Lower duration or resolution for a longer clip.",
-                &[&p.num_frames(), &p.width, &p.height, &cap],
-            ))
-            .size(9.0),
+    // Tela-style preflight: estimate the real activation envelope, including
+    // reference media, and offer a one-click safe frame count. The submit path
+    // applies the same cap so a stale/ignored warning cannot start an OOM job.
+    let requested_frames = p.num_frames();
+    let vram_total_gib = app.gpus.first().map(|g| g.vram_total_mb / 1024.0).unwrap_or(0.0);
+    let (ref_images, ref_videos) = if mode == StudioMode::Ref2VA {
+        (app.studio_ref_images.len(), app.studio_ref_videos.len())
+    } else {
+        (0, 0)
+    };
+    let advice = if p.split_gpu {
+        vram_advice(p.width, p.height, requested_frames, vram_total_gib,
+                    ref_videos > 0, ref_images)
+    } else {
+        None
+    };
+    let mut apply_cap = None;
+    if let Some(advice) = advice {
+        let over = requested_frames > advice.cap_frames
+            || advice.estimated_peak_gb > advice.budget_gb;
+        let peak = format!("{:.1}", advice.estimated_peak_gb);
+        let budget = format!("{:.1}", advice.budget_gb);
+        let policy = if advice.paged {
+            tr(lang, "CPU paging")
+        } else {
+            tr(lang, "resident split")
+        };
+        let summary = crate::i18n::tf(
+            lang,
+            "Estimated VRAM {} GB · safe budget {} GB · {}",
+            &[&peak, &budget, &policy],
         );
+        ui.colored_label(
+            if over { color::amber() } else { color::text3() },
+            egui::RichText::new(summary).size(9.0),
+        );
+        if requested_frames > advice.cap_frames {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    color::amber(),
+                    egui::RichText::new(crate::i18n::tf(
+                        lang,
+                        "{} frames exceeds the safe ~{}f limit for these references.",
+                        &[&requested_frames, &advice.cap_frames],
+                    ))
+                    .size(9.0),
+                );
+                if ui.small_button(tr(lang, "Apply safe length")).clicked() {
+                    apply_cap = Some(advice.cap_frames);
+                }
+            });
+        }
+        if requested_frames <= 124 && advice.estimated_peak_gb > advice.budget_gb {
+            ui.colored_label(
+                color::amber(),
+                egui::RichText::new(tr(lang, "Minimum length may still exceed VRAM; lower the resolution before generating."))
+                    .size(9.0),
+            );
+        }
+        ui.add_space(4.0);
     }
 
     // FPS + sampling steps: two independent rows avoid their minimum slider
@@ -610,6 +732,14 @@ fn draw_params_panel(ui: &mut egui::Ui, app: &mut H3App, lang: crate::i18n::Lang
             color::teal(),
             egui::RichText::new(tr(lang, "Turbo LoRA hint")).size(9.0),
         );
+    }
+    if let Some(cap) = apply_cap {
+        p.duration_sec = duration_for_frame_cap(cap, p.fps);
+        app.set_toast(crate::i18n::tf(
+            lang,
+            "Duration set to {} frames to reduce VRAM peak",
+            &[&cap],
+        ));
     }
 }
 
@@ -705,6 +835,46 @@ fn build_video_graph(app: &H3App, mode: StudioMode) -> serde_json::Value {
                 prefix: "h3_ref2va".into(),
             };
             crate::workflows::ref2va_workflow(&p)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{duration_for_frame_cap, vram_advice, StudioParams};
+
+    #[test]
+    fn heavy_ref2va_caps_before_the_observed_oom_region() {
+        let a = vram_advice(1344, 768, 243, 31.73, true, 6).unwrap();
+        assert!(a.paged);
+        assert_eq!(a.cap_frames, 124);
+        let safe = vram_advice(1344, 768, 124, 31.73, true, 6).unwrap();
+        assert!(safe.estimated_peak_gb <= safe.budget_gb);
+    }
+
+    #[test]
+    fn ordinary_short_video_is_not_over_capped() {
+        let a = vram_advice(1344, 768, 124, 31.73, false, 0).unwrap();
+        assert_eq!(a.cap_frames, 141);
+        assert!(a.estimated_peak_gb <= a.budget_gb);
+    }
+
+    #[test]
+    fn lower_resolution_relaxes_the_cap() {
+        let hd = vram_advice(1344, 768, 243, 31.73, true, 6).unwrap();
+        let sd = vram_advice(1024, 576, 243, 31.73, true, 6).unwrap();
+        assert!(sd.cap_frames > hd.cap_frames);
+        assert_eq!(sd.cap_frames, 226);
+    }
+
+    #[test]
+    fn safe_duration_round_trips_to_the_same_grid() {
+        for cap in [124, 141, 192] {
+            let params = StudioParams {
+                duration_sec: duration_for_frame_cap(cap, 24),
+                ..StudioParams::default()
+            };
+            assert_eq!(params.num_frames(), cap);
         }
     }
 }
